@@ -1,21 +1,12 @@
 import Foundation
 
 public struct ReadingPlace: Sendable {
-    public var chapter: Int
-    public var offset: Int
-    public var updated: Date?
-
-    public init(chapter: Int, offset: Int, updated: Date?) {
-        self.chapter = chapter
-        self.offset = offset
-        self.updated = updated
-    }
+    public var chapter: Int, offset: Int, updated: Date?
+    public init(chapter: Int, offset: Int, updated: Date?) { self.chapter = chapter; self.offset = offset; self.updated = updated }
 }
 
 public struct ReadingMark: Identifiable, Equatable, Codable, Sendable {
-    public let chapter: Int
-    public let offset: Int
-    public let excerpt: String
+    public let chapter: Int, offset: Int, excerpt: String
     public var id: String { "\(chapter)-\(offset)" }
 }
 
@@ -23,26 +14,23 @@ public struct ReadingMark: Identifiable, Equatable, Codable, Sendable {
 public struct ReadingPlaces {
     private let defaults: UserDefaults
     public init(defaults: UserDefaults = .standard) { self.defaults = defaults }
+    private func markKey(_ book: String) -> String { "novel.marks.v1." + book }
+    private func key(_ book: String) -> String { "novel.place.v1." + book }
 
     public func place(for book: String) -> ReadingPlace {
-        let saved = defaults.dictionary(forKey: key(book))
-        return ReadingPlace(chapter: max(0, saved?["chapter"] as? Int ?? 0),
-                            offset: max(0, saved?["offset"] as? Int ?? 0), updated: saved?["updated"] as? Date)
+        let d = defaults.dictionary(forKey: key(book))
+        return ReadingPlace(chapter: max(0, d?["chapter"] as? Int ?? 0), offset: max(0, d?["offset"] as? Int ?? 0), updated: d?["updated"] as? Date)
     }
 
-    public func save(book: String, chapter: Int, offset: Int) {
-        save(ReadingPlace(chapter: chapter, offset: offset, updated: Date()), for: book)
-    }
+    public func save(book: String, chapter: Int, offset: Int) { save(ReadingPlace(chapter: chapter, offset: offset, updated: Date()), for: book) }
 
     public func save(_ place: ReadingPlace, for book: String) {
-        var record: [String: Any] = ["chapter": place.chapter, "offset": place.offset]
-        record["updated"] = place.updated
-        defaults.set(record, forKey: key(book))
+        var r: [String: Any] = ["chapter": place.chapter, "offset": place.offset]; r["updated"] = place.updated
+        defaults.set(r, forKey: key(book))
     }
 
     public func marks(for book: String) -> [ReadingMark] {
-        guard let data = defaults.data(forKey: markKey(book)) else { return [] }
-        return (try? JSONDecoder().decode([ReadingMark].self, from: data)) ?? []
+        defaults.data(forKey: markKey(book)).flatMap { try? JSONDecoder().decode([ReadingMark].self, from: $0) } ?? []
     }
 
     public func addMark(book: String, chapter: Int, offset: Int, excerpt: String) {
@@ -53,14 +41,8 @@ public struct ReadingPlaces {
     }
 
     public func removeMark(book: String, mark: ReadingMark) {
-        let saved = marks(for: book).filter { $0.id != mark.id }
-        defaults.set(try? JSONEncoder().encode(saved), forKey: markKey(book))
+        defaults.set(try? JSONEncoder().encode(marks(for: book).filter { $0.id != mark.id }), forKey: markKey(book))
     }
 
-    public func remove(book: String) {
-        defaults.removeObject(forKey: key(book))
-        defaults.removeObject(forKey: markKey(book))
-    }
-    private func markKey(_ book: String) -> String { "novel.marks.v1." + book }
-    private func key(_ book: String) -> String { "novel.place.v1." + book }
+    public func remove(book: String) { defaults.removeObject(forKey: key(book)); defaults.removeObject(forKey: markKey(book)) }
 }

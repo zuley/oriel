@@ -1,26 +1,15 @@
 import Foundation
 
 public struct NovelChapter: Codable, Equatable, Sendable {
-    public let title: String
-    public let text: String
-
+    public let title: String, text: String
     public func simplified() -> Self {
-        let transform = StringTransform("Hant-Hans")
-        let displayTitle = title.applyingTransform(transform, reverse: false) ?? title
-        // The reader records UTF-16 positions in the original edition. Only apply
-        // substitutions at matching character slots; leave exceptional lines intact.
-        func aligned(_ source: String, _ converted: String) -> Bool {
-            source.utf16.elementsEqual(converted.utf16) { lhs, rhs in
-                lhs == rhs || ((0x3400...0x9fff).contains(lhs) && (0x3400...0x9fff).contains(rhs))
-            }
-        }
-        guard let converted = text.applyingTransform(transform, reverse: false) else { return self }
-        if aligned(text, converted) { return Self(title: displayTitle, text: converted) }
-        let originalLines = text.components(separatedBy: "\n")
-        let convertedLines = converted.components(separatedBy: "\n")
-        guard originalLines.count == convertedLines.count else { return Self(title: displayTitle, text: text) }
-        let lines = zip(originalLines, convertedLines).map { aligned($0, $1) ? $1 : $0 }
-        return Self(title: displayTitle, text: lines.joined(separator: "\n"))
+        let t = StringTransform("Hant-Hans"), dt = title.applyingTransform(t, reverse: false) ?? title
+        // Keep UTF-16 character slots aligned so saved offsets remain valid across script switches.
+        func aligned(_ a: String, _ b: String) -> Bool { a.utf16.elementsEqual(b.utf16) { $0 == $1 || ((0x3400...0x9fff).contains($0) && (0x3400...0x9fff).contains($1)) } }
+        guard let conv = text.applyingTransform(t, reverse: false) else { return self }
+        if aligned(text, conv) { return Self(title: dt, text: conv) }
+        let ol = text.components(separatedBy: "\n"), cl = conv.components(separatedBy: "\n"); guard ol.count == cl.count else { return Self(title: dt, text: text) }
+        return Self(title: dt, text: zip(ol, cl).map { aligned($0, $1) ? $1 : $0 }.joined(separator: "\n"))
     }
 }
 
@@ -41,114 +30,62 @@ public enum ReadingError: LocalizedError {
 public enum NovelText {
     static let limit = 32 * 1024 * 1024
     private enum Heading { case volume, chapter }
-    private static let heading = try! NSRegularExpression(
-        pattern: #"^(?:第[零〇○一二两兩三四五六七八九十百千万萬廿卅壹贰叁\d]{1,12}([回章卷节節篇集部])|(?:楔子|序章|尾声|尾聲|后记|後記)(?:\s|$)|Chapter\s+(?:\d+|[IVXLCDM]+)\b)"#,
-        options: [.caseInsensitive])
+    private static let heading = try! NSRegularExpression(pattern: #"^(?:第[零〇○一二两兩三四五六七八九十百千万萬廿卅壹贰叁\d]{1,12}([回章卷节節篇集部])|(?:楔子|序章|尾声|尾聲|后记|後記)(?:\s|$)|Chapter\s+(?:\d+|[IVXLCDM]+)\b)"#, options: [.caseInsensitive])
+    private static let binaryControls = CharacterSet(charactersIn: UnicodeScalar(0)!...UnicodeScalar(8)!).union(CharacterSet(charactersIn: UnicodeScalar(14)!...UnicodeScalar(31)!))
 
     public static func chapters(data: Data, legacyGutenberg: Bool = false) throws -> [NovelChapter] {
         guard data.count <= limit else { throw ReadingError.oversized }
-        let decoded = try decode(data)
-        var lines = decoded.replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n").components(separatedBy: "\n")[...]
+        var lines = try decode(data).replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n").components(separatedBy: "\n")[...]
         if legacyGutenberg {
-            guard let start = lines.firstIndex(where: { $0.hasPrefix("*** START OF") }),
-                  let end = lines.lastIndex(where: { $0.hasPrefix("*** END OF") }), start < end else {
-                throw ReadingError.damaged
-            }
-            let marker = lines[start]
-            lines = lines[(start + 1)..<end]
+            guard let s = lines.firstIndex(where: { $0.hasPrefix("*** START OF") }), let e = lines.lastIndex(where: { $0.hasPrefix("*** END OF") }), s < e else { throw ReadingError.damaged }
+            let marker = lines[s]; lines = lines[(s + 1)..<e]
             while let raw = lines.first {
-                let line = raw.trimmingCharacters(in: .whitespaces)
-                let sourceCredit = line.hasPrefix("Produced by ") || line.hasPrefix("Language: ")
-                let cover = !line.isEmpty && (marker.hasSuffix(line + " ***") || (line.count < 12 && line.hasSuffix("著")))
-                guard line.isEmpty || sourceCredit || cover else { break }
-                lines = lines.dropFirst()
+                let l = raw.trimmingCharacters(in: .whitespaces), credit = l.hasPrefix("Produced by ") || l.hasPrefix("Language: ")
+                let cover = !l.isEmpty && (marker.hasSuffix(l + " ***") || (l.count < 12 && l.hasSuffix("著")))
+                guard l.isEmpty || credit || cover else { break }; lines = lines.dropFirst()
             }
         }
-        var chapters: [NovelChapter] = []
-        var title: String?
-        var volume: String?
-        var body: [String] = []
+        var chapters: [NovelChapter] = [], title: String?, volume: String?, body: [String] = []
         func finish() {
-            let content = body.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            body.removeAll(keepingCapacity: true)
-            guard !content.isEmpty else { return }
-            if title == nil, ["目录", "目錄", "contents", "table of contents"].contains(content.lowercased()) { return }
-            let name = title ?? "序言"
-            let label = volume.map { $0 == name ? name : "\($0) · \(name)" } ?? name
+            let content = body.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines); body.removeAll(keepingCapacity: true)
+            guard !content.isEmpty, !(title == nil && ["目录", "目錄", "contents", "table of contents"].contains(content.lowercased())) else { return }
+            let name = title ?? "序言", label = volume.map { $0 == name ? name : "\($0) · \(name)" } ?? name
             chapters.append(contentsOf: sections(title: label, text: content, size: title == nil || title == "正文" ? 16_000 : 100_000))
         }
-        for (index, raw) in lines.enumerated() {
-            if index.isMultiple(of: 512) { try Task.checkCancellation() }
-            let line = raw.trimmingCharacters(in: .whitespaces)
-            if let kind = headingType(line) {
-                finish()
-                if kind == .volume { volume = line }
-                title = line
-            } else if legacyGutenberg && !line.isEmpty {
+        for (i, raw) in lines.enumerated() {
+            if i.isMultiple(of: 512) { try Task.checkCancellation() }; let line = raw.trimmingCharacters(in: .whitespaces)
+            if let kind = headingType(line) { finish(); if kind == .volume { volume = line }; title = line }
+            else if legacyGutenberg && !line.isEmpty {
                 guard !(line.hasPrefix("---") && line.allSatisfy({ $0 == "-" })) else { continue }
-                // Older downloaded editions hard-wrap print lines. Blank lines and indentation
-                // mark paragraphs; remove only those wraps when repairing a legacy copy.
-                if !body.isEmpty, body.last != "", raw.first?.isWhitespace != true {
-                    body[body.count - 1].append(line)
-                } else {
-                    body.append(line)
-                }
-            } else if !line.isEmpty || body.last != "" {
-                body.append(line)
-            }
+                if !body.isEmpty, body.last != "", raw.first?.isWhitespace != true { body[body.count - 1].append(line) } else { body.append(line) }
+            } else if !line.isEmpty || body.last != "" { body.append(line) }
         }
-        if title == nil { title = "正文" }
-        finish()
-        guard chapters.contains(where: { !$0.text.isEmpty }) else { throw ReadingError.empty }
-        return chapters
+        if title == nil { title = "正文" }; finish(); guard chapters.contains(where: { !$0.text.isEmpty }) else { throw ReadingError.empty }; return chapters
     }
 
     private static func headingType(_ line: String) -> Heading? {
-        guard !line.isEmpty, line.utf8.count <= 300,
-              let match = heading.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
-              let range = Range(match.range, in: line) else { return nil }
+        guard !line.isEmpty, line.utf8.count <= 300, let m = heading.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)), let range = Range(m.range, in: line) else { return nil }
         let tail = line[range.upperBound...]
-        if let first = tail.first, !first.isWhitespace, !":：、.．—-".contains(first) {
-            // Short unpunctuated chapter titles can immediately follow the number.
-            guard tail.count <= 20, tail.rangeOfCharacter(from: .punctuationCharacters) == nil else { return nil }
-        }
-        if let unit = Range(match.range(at: 1), in: line), "卷部篇集".contains(line[unit]) { return .volume }
-        return .chapter
+        if let first = tail.first, !first.isWhitespace, !":：、.．—-".contains(first) { guard tail.count <= 20, tail.rangeOfCharacter(from: .punctuationCharacters) == nil else { return nil } }
+        return Range(m.range(at: 1), in: line).map { "卷部篇集".contains(line[$0]) ? .volume : .chapter } ?? .chapter
     }
-
     static func sections(title: String, text: String, size: Int = 100_000) -> [NovelChapter] {
-        guard text.utf8.count > size else { return [NovelChapter(title: title, text: text)] }
-        var remainder = text[...]
-        var result: [NovelChapter] = []
-        while let boundary = remainder.index(remainder.startIndex, offsetBy: size, limitedBy: remainder.endIndex),
-              boundary < remainder.endIndex {
-            let nearEnd = remainder.index(boundary, offsetBy: -1000)
-            let split = remainder[nearEnd..<boundary].lastIndex(of: "\n") ?? boundary
-            let part = String(remainder[..<split])
-            result.append(NovelChapter(title: result.isEmpty ? title : "\(title) · \(result.count + 1)", text: part))
-            remainder = remainder[split...]
+        guard text.utf8.count > size else { return [NovelChapter(title: title, text: text)] }; var rem = text[...], out: [NovelChapter] = []
+        while let bound = rem.index(rem.startIndex, offsetBy: size, limitedBy: rem.endIndex), bound < rem.endIndex {
+            let split = rem[rem.index(bound, offsetBy: -1000)..<bound].lastIndex(of: "\n") ?? bound
+            out.append(NovelChapter(title: out.isEmpty ? title : "\(title) · \(out.count + 1)", text: String(rem[..<split]))); rem = rem[split...]
         }
-        result.append(NovelChapter(title: result.isEmpty ? title : "\(title) · \(result.count + 1)", text: String(remainder)))
-        return result
+        out.append(NovelChapter(title: out.isEmpty ? title : "\(title) · \(out.count + 1)", text: String(rem))); return out
     }
-
-    private static let binaryControls = CharacterSet(charactersIn: UnicodeScalar(0)!...UnicodeScalar(8)!)
-        .union(CharacterSet(charactersIn: UnicodeScalar(14)!...UnicodeScalar(31)!))
-
     private static func decode(_ data: Data) throws -> String {
-        let encoding: String.Encoding
-        if data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]) { encoding = .utf16 }
-        else if let utf8 = String(data: data, encoding: .utf8) {
-            guard utf8.rangeOfCharacter(from: binaryControls) == nil else { throw ReadingError.unreadable }
-            return utf8.hasPrefix("\u{FEFF}") ? String(utf8.dropFirst()) : utf8
-        } else {
-            let gb = CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
-            encoding = .init(rawValue: CFStringConvertEncodingToNSStringEncoding(gb))
+        if data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]) {
+            guard let s = String(data: data, encoding: .utf16), s.rangeOfCharacter(from: binaryControls) == nil else { throw ReadingError.unreadable }; return s
         }
-        guard let result = String(data: data, encoding: encoding), result.rangeOfCharacter(from: binaryControls) == nil else {
-            throw ReadingError.unreadable
+        if let utf8 = String(data: data, encoding: .utf8) {
+            guard utf8.rangeOfCharacter(from: binaryControls) == nil else { throw ReadingError.unreadable }; return utf8.hasPrefix("\u{FEFF}") ? String(utf8.dropFirst()) : utf8
         }
-        return result
+        let gb = CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+        guard let s = String(data: data, encoding: .init(rawValue: CFStringConvertEncodingToNSStringEncoding(gb))), s.rangeOfCharacter(from: binaryControls) == nil else { throw ReadingError.unreadable }
+        return s
     }
 }

@@ -4,517 +4,356 @@ import OrielCore
 import OrielReading
 
 @MainActor
-final class MiniPanel: NSPanel, NSWindowDelegate {
+final class MiniPanel: NSPanel, NSWindowDelegate, PageHost {
     struct Actions {
-        let toggleLock: () -> Void
-        let unlock: () -> Void
-        let toggleAutomaticHiding: () -> Void
-        var toggleAllSpaces: () -> Void = {}
-        let recover: () -> Void
-        let hide: () -> Void
-        let close: () -> Void
-        let frameChanged: (CGRect) -> Void
-        let geometryInteractionChanged: (Bool) -> Void
-        var toggleAutomaticFolding: () -> Void = {}
-        var renameWindow: () -> Void = {}
-        var noteIsOpenElsewhere: (UUID) -> Bool = { _ in false }
-        var focusNoteElsewhere: (UUID) -> Bool = { _ in false }
+        let toggleLock: () -> Void, unlock: () -> Void, toggleAutomaticHiding: () -> Void
+        var toggleAllSpaces: () -> Void = {}, recover: () -> Void = {}
+        let hide: () -> Void, close: () -> Void, frameChanged: (CGRect) -> Void, geometryInteractionChanged: (Bool) -> Void
+        var toggleAutomaticFolding: () -> Void = {}, renameWindow: () -> Void = {}
+        var noteIsOpenElsewhere: (UUID) -> Bool = { _ in false }, focusNoteElsewhere: (UUID) -> Bool = { _ in false }
         var transparencyRecoveryChanged: (Bool) -> Void = { _ in }
     }
+    enum GeometryInteraction: Equatable { case dragging, resizing }
 
-    enum GeometryInteraction: Equatable {
-        case dragging
-        case resizing
-    }
-
-    let actions: Actions
-    private(set) var chrome: MiniWindowChromeView!
-    let pages: PageFactory
-    private(set) var currentState: WindowSnapshot?
-    let windowTabs = WindowTabs()
+    let actions: Actions, pages: PageFactory, windowTabs = WindowTabs()
+    private(set) var chrome: MiniWindowChromeView!, currentState: WindowSnapshot?, geometryInteraction: GeometryInteraction?, isDisposed = false
     var selected: WindowTab { windowTabs.selected }
-    /// The page on screen; told when it leaves.
-    var presented: TabPage?
-    var noteChanges: AnyCancellable?
-    var noteRefreshPending = false
-    private(set) var geometryInteraction: GeometryInteraction?
-    private var resizeStart: (frame: NSRect, pointer: NSPoint)?
-    private var dragCompletionTimer: Timer?
+    var presented: TabPage?, noteChanges: AnyCancellable?, noteRefreshPending = false
     weak var hoveredResizeHandle: PanelResizeHandle?
-    private var lockRecoveryPanel: LockRecoveryPanel?
+    private var resizeStart: (frame: NSRect, pointer: NSPoint)?, dragCompletionTimer: Timer?, lockRecoveryPanel: LockRecoveryPanel?
     private let settingsPanel = WindowSettingsPanel()
-    private var settingsCloseTimer: Timer?
-    private var backgroundOpacity: Double = 0.75
-    private var emphasis: WindowGroupController.Emphasis = .normal
-    private var contentOpacity: Double = 0.75
-    private var revealingToolbar = false
-    private var trackingMenus = Set<ObjectIdentifier>()
-    private(set) var isDisposed = false
-    private var applyingPresentationFrame = false
-    private var expandedMinimumHeight: CGFloat = 90
+    private var settingsCloseTimer: Timer?, backgroundOpacity = 0.75, contentOpacity = 0.75
+    private var emphasis: WindowGroupController.Emphasis = .normal, revealingToolbar = false
+    private var trackingMenus = Set<ObjectIdentifier>(), applyingPresentationFrame = false, expandedMinimumHeight: CGFloat = 90
 
     var bodyFrame: NSRect {
         let body = convertToScreen(chrome.convert(chrome.bounds, to: nil))
         guard let state = currentState, state.isFolded else { return body }
-        let y = state.foldingEdge == .bottom ? body.minY : body.maxY - state.frame.height
-        return NSRect(x: body.minX, y: y,
-                      width: body.width, height: state.frame.height)
+        return NSRect(x: body.minX, y: state.foldingEdge == .bottom ? body.minY : body.maxY - state.frame.height, width: body.width, height: state.frame.height)
     }
-
     var foldingVisibleFrame: NSRect? {
         let body = convertToScreen(chrome.convert(chrome.bounds, to: nil))
-        let barY = currentState?.isFolded == true ? body.midY
-            : (currentState?.foldingEdge == .bottom ? body.minY + 14 : body.maxY - 14)
-        let anchor = NSPoint(x: body.midX, y: barY)
-        let display = NSScreen.screens.first { $0.frame.contains(anchor) } ?? screen ?? NSScreen.main
-        // Core stores the body; leave room for the native adapter's four-point shadow.
-        return display?.visibleFrame.insetBy(dx: 4, dy: 4)
+        let y = currentState?.isFolded == true ? body.midY : (currentState?.foldingEdge == .bottom ? body.minY + 14 : body.maxY - 14)
+        return (NSScreen.screens.first { $0.frame.contains(NSPoint(x: body.midX, y: y)) } ?? screen ?? NSScreen.main)?.visibleFrame.insetBy(dx: 4, dy: 4)
     }
+    var hasEditingFocus: Bool { isKeyWindow && firstResponder.flatMap { selected.current?.hasEditingFocus($0) } == true }
+    var keepsWindowVisible: Bool { attachedSheet != nil || settingsPanel.isVisible || selected.current?.keepsWindowVisible == true || !trackingMenus.isEmpty }
+    var canManageTabs: Bool { !isDisposed && isVisible && currentState?.isLocked == false }
+    var hostWindow: NSPanel { self }
+    var isGeometryInteracting: Bool { geometryInteraction != nil }
 
-    var hasEditingFocus: Bool {
-        guard isKeyWindow, let responder = firstResponder, let page = selected.current else { return false }
-        return page.hasEditingFocus(responder)
-    }
-
-    var keepsWindowVisible: Bool {
-        attachedSheet != nil || settingsPanel.isVisible || selected.current?.keepsWindowVisible == true
-            || !trackingMenus.isEmpty
-    }
-
-    init(frame: CGRect, library: NovelLibrary, watchlist: StockWatchlist, preferences: AppPreferences,
-         notes: NotesWorkspace = .shared, actions: Actions) {
-        self.actions = actions
-        pages = PageFactory(library: library, watchlist: watchlist, notes: notes)
-        self.backgroundOpacity = preferences.backgroundOpacity
-        self.contentOpacity = preferences.contentOpacity
-        super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel, .resizable],
-                   backing: .buffered, defer: false)
-        title = L("Oriel 迷你窗")
-        isReleasedWhenClosed = false
-        isFloatingPanel = true
-        becomesKeyOnlyIfNeeded = true
-        hidesOnDeactivate = false
-        level = .statusBar
-        collectionBehavior = [.stationary, .fullScreenAuxiliary]
-        isMovable = true
-        isMovableByWindowBackground = false
-        acceptsMouseMovedEvents = true
-        contentMinSize = CGSize(width: min(frame.width, 120), height: min(frame.height, 90))
-        expandedMinimumHeight = contentMinSize.height
-        isOpaque = false
-        backgroundColor = .clear
-        animationBehavior = .none
-        hasShadow = false
-
+    init(frame: CGRect, library: NovelLibrary, watchlist: StockWatchlist, preferences: AppPreferences, notes: NotesWorkspace = .shared, actions: Actions) {
+        self.actions = actions; pages = PageFactory(library: library, watchlist: watchlist, notes: notes)
+        backgroundOpacity = preferences.backgroundOpacity; contentOpacity = preferences.contentOpacity
+        super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel, .resizable], backing: .buffered, defer: false)
+        title = L("Oriel 迷你窗"); configureFloating(); isMovable = true; isMovableByWindowBackground = false; acceptsMouseMovedEvents = true
+        contentMinSize = CGSize(width: min(frame.width, 120), height: min(frame.height, 90)); expandedMinimumHeight = contentMinSize.height
         chrome = MiniWindowChromeView(actions: .init(
-            addTab: { [weak self] in self?.addTab() },
-            selectTab: { [weak self] in self?.selectTab(number: $0) },
-            moveTab: { [weak self] number, index in self?.moveTab(number: number, to: index) },
-            closeTab: { [weak self] in self?.closeTab(number: $0) },
-            openPage: { [weak self] kind in self?.openPage(kind) },
-            dropNovel: { [weak self] urls in
-                guard let self, canManageTabs else { return false }
-                openPage(.novel)
-                (selected.current as? NovelPage)?.openFiles(urls)
-                return true
-            },
-            renameWindow: actions.renameWindow,
-            windowSettings: { [weak self] sender in self?.showSettings(from: sender) },
-            settingsHover: { [weak self] entered in self?.settingsHoverChanged(entered) },
-            toggleFolding: actions.toggleAutomaticFolding,
-            toggleAutomaticHiding: actions.toggleAutomaticHiding,
-            toggleAllSpaces: actions.toggleAllSpaces,
-            toggleLock: actions.toggleLock,
-            hide: actions.hide,
-            close: actions.close,
-            drag: { [weak self] event in self?.beginDrag(with: event) }
-        ))
-        let shadowView = PanelShadowView(frame: NSRect(origin: .zero, size: frame.size))
-        contentView = shadowView
-        chrome.frame = shadowView.bodyRect
-        shadowView.chrome = chrome
-        shadowView.addSubview(chrome)
-        shadowView.installResizeHandles()
-        applyTransparency()
-        refreshTabs()
-        showHome()
-        delegate = self
-        let center = NotificationCenter.default
-        center.addObserver(self, selector: #selector(menuBegan(_:)), name: NSMenu.didBeginTrackingNotification, object: nil)
-        center.addObserver(self, selector: #selector(menuEnded(_:)), name: NSMenu.didEndTrackingNotification, object: nil)
+            addTab: { [weak self] in self?.addTab() }, selectTab: { [weak self] in self?.selectTab(number: $0) },
+            moveTab: { [weak self] n, i in self?.moveTab(number: n, to: i) }, closeTab: { [weak self] in self?.closeTab(number: $0) },
+            openPage: { [weak self] in self?.openPage($0) },
+            dropNovel: { [weak self] urls in guard let self, canManageTabs else { return false }; openPage(.novel); (selected.current as? NovelPage)?.openFiles(urls); return true },
+            renameWindow: actions.renameWindow, windowSettings: { [weak self] in self?.showSettings(from: $0) },
+            settingsHover: { [weak self] in self?.settingsHoverChanged($0) }, toggleFolding: actions.toggleAutomaticFolding,
+            toggleAutomaticHiding: actions.toggleAutomaticHiding, toggleAllSpaces: actions.toggleAllSpaces,
+            toggleLock: actions.toggleLock, hide: actions.hide, close: actions.close, drag: { [weak self] in self?.beginDrag(with: $0) }))
+        let shadow = PanelShadowView(frame: NSRect(origin: .zero, size: frame.size))
+        contentView = shadow; chrome.frame = shadow.bodyRect; shadow.chrome = chrome; shadow.addSubview(chrome); shadow.installResizeHandles()
+        applyTransparency(); refreshTabs(); showHome(); delegate = self
+        NotificationCenter.default.addObserver(self, selector: #selector(menuBegan(_:)), name: NSMenu.didBeginTrackingNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(menuEnded(_:)), name: NSMenu.didEndTrackingNotification, object: nil)
     }
 
-    @objc private func menuBegan(_ notification: Notification) {
-        guard let menu = notification.object as? NSMenu, canManageTabs,
-              !trackingMenus.isEmpty || frame.contains(NSEvent.mouseLocation) else { return }
-        trackingMenus.insert(ObjectIdentifier(menu))
+    @objc private func menuBegan(_ n: Notification) {
+        if let m = n.object as? NSMenu, canManageTabs, !trackingMenus.isEmpty || frame.contains(NSEvent.mouseLocation) { trackingMenus.insert(ObjectIdentifier(m)) }
     }
-
-    @objc private func menuEnded(_ notification: Notification) {
-        if let menu = notification.object as? NSMenu { trackingMenus.remove(ObjectIdentifier(menu)) }
-    }
-
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        handleTabKeyEquivalent(event) || super.performKeyEquivalent(with: event)
-    }
-
+    @objc private func menuEnded(_ n: Notification) { if let m = n.object as? NSMenu { trackingMenus.remove(ObjectIdentifier(m)) } }
+    override func performKeyEquivalent(with event: NSEvent) -> Bool { handleTabKeyEquivalent(event) || super.performKeyEquivalent(with: event) }
     override var canBecomeKey: Bool { !ignoresMouseEvents }
     override var canBecomeMain: Bool { false }
-
     func setAppearsOnAllSpaces(_ enabled: Bool) {
         guard !isDisposed else { return }
-        var behavior = collectionBehavior
-        if enabled { behavior.insert(.canJoinAllSpaces) }
-        else { behavior.remove(.canJoinAllSpaces) }
-        collectionBehavior = behavior
-        chrome.setAppearsOnAllSpaces(enabled)
-        lockRecoveryPanel?.collectionBehavior = behavior
+        if enabled { collectionBehavior.insert(.canJoinAllSpaces) } else { collectionBehavior.remove(.canJoinAllSpaces) }
+        chrome.setAppearsOnAllSpaces(enabled); lockRecoveryPanel?.collectionBehavior = collectionBehavior
     }
-
-    func setWindowName(_ name: String) {
-        title = "Oriel · \(name)"
-        chrome.setWindowName(name)
-    }
-
-    /// Re-apply the labels that AppKit built once: window name, chrome buttons,
-    /// home tiles and tab titles. SwiftUI page content redraws itself.
-    func relocalize(name: String) {
-        setWindowName(name)
-        chrome.relocalize()
-        refreshTabs()
-    }
-
-    func cancelGeometryInteraction() {
-        finishGeometryInteraction(reportFinalFrame: false, notify: false)
-    }
-
-    func prepareForFolding() {
-        selected.current?.commitEditing()
-        makeFirstResponder(nil)
-    }
+    func setWindowName(_ name: String) { title = "Oriel · \(name)"; chrome.setWindowName(name) }
+    func relocalize(name: String) { setWindowName(name); chrome.relocalize(); refreshTabs() }
+    func cancelGeometryInteraction() { finishGeometryInteraction(reportFinalFrame: false, notify: false) }
+    func prepareForFolding() { selected.current?.commitEditing(); makeFirstResponder(nil) }
 
     func apply(_ state: WindowSnapshot) {
         guard !isDisposed else { return }
-        currentState = state
-        presented?.windowVisibilityChanged(state.isVisible)
-        if !state.isVisible { chrome?.dismissTooltip() }
+        currentState = state; presented?.windowVisibilityChanged(state.isVisible); if !state.isVisible { chrome?.dismissTooltip() }
         if state.isLocked || !state.isVisible {
-            pages.library.flushPlaces()
-            if let sheet = attachedSheet { endSheet(sheet, returnCode: .cancel) }
-            hoveredResizeHandle?.releaseCursor()
-            presented?.windowWillConceal()
-            if hasEditingFocus {
-                makeFirstResponder(nil)
-            }
-            settingsPanel.performClose(nil)
-            // The corresponding controller command already ends the interaction.
-            // Applying a snapshot must not synchronously emit a new state transition.
-            finishGeometryInteraction(reportFinalFrame: false, notify: false)
+            pages.library.flushPlaces(); if let sheet = attachedSheet { endSheet(sheet, returnCode: .cancel) }
+            hoveredResizeHandle?.releaseCursor(); presented?.windowWillConceal(); if hasEditingFocus { makeFirstResponder(nil) }
+            settingsPanel.performClose(nil); cancelGeometryInteraction()
         }
         if state.isLocked && isKeyWindow { resignKey() }
-        ignoresMouseEvents = state.isLocked
-        alphaValue = state.opacity * (emphasis == .dimmed ? 0.22 : 1)
+        ignoresMouseEvents = state.isLocked; alphaValue = state.opacity * (emphasis == .dimmed ? 0.22 : 1)
         if !state.isVisible && isVisible { orderOut(nil) }
-        applyPresentationFrame(state)
-        updateToolbar()
-        if state.isVisible && !isVisible {
-            // Automatic revelation must not activate the app or acquire keyboard focus.
-            orderFrontRegardless()
-        } else if !state.isVisible && isVisible {
-            orderOut(nil)
-        }
+        applyPresentationFrame(state); updateToolbar()
+        if state.isVisible && !isVisible { orderFrontRegardless() }
         synchronizeLockRecovery()
     }
 
     private func applyPresentationFrame(_ state: WindowSnapshot) {
-        applyingPresentationFrame = true
-        defer { applyingPresentationFrame = false }
+        applyingPresentationFrame = true; defer { applyingPresentationFrame = false }
         if state.isFolded { chrome.setFolded(true) }
         contentMinSize.height = state.isFolded ? min(expandedMinimumHeight, 36) : expandedMinimumHeight
-        let target = state.presentationFrame.insetBy(dx: -4, dy: -4)
-        if frame != target {
-            setFrame(target, display: state.isVisible)
-        }
+        let target = state.presentationFrame.insetBy(dx: -4, dy: -4); if frame != target { setFrame(target, display: state.isVisible) }
         if !state.isFolded { chrome.setFolded(false) }
     }
 
     func dispose() {
-        guard !isDisposed else { return }
-        isDisposed = true
-        cancelSettingsClose()
-        noteChanges = nil
+        guard !isDisposed else { return }; isDisposed = true; cancelSettingsClose(); noteChanges = nil
         if let sheet = attachedSheet { endSheet(sheet, returnCode: .cancel) }
         NotificationCenter.default.removeObserver(self, name: NSMenu.didBeginTrackingNotification, object: nil)
         NotificationCenter.default.removeObserver(self, name: NSMenu.didEndTrackingNotification, object: nil)
-        trackingMenus.removeAll()
-        hoveredResizeHandle?.releaseCursor()
-        presented = nil
-        settingsPanel.performClose(nil)
-        settingsPanel.contentViewController = nil
-        delegate = nil
-        finishGeometryInteraction(reportFinalFrame: false, notify: false)
-        hideLockRecovery()
-        lockRecoveryPanel?.close()
-        lockRecoveryPanel = nil
-        windowTabs.dispose()
-        contentView = nil
-        chrome = nil
-        orderOut(nil)
-        close()
+        trackingMenus.removeAll(); hoveredResizeHandle?.releaseCursor(); presented = nil
+        settingsPanel.performClose(nil); settingsPanel.contentViewController = nil; delegate = nil
+        cancelGeometryInteraction(); hideLockRecovery(); lockRecoveryPanel?.close(); lockRecoveryPanel = nil
+        windowTabs.dispose(); contentView = nil; chrome = nil; orderOut(nil); close()
     }
 
     func beginDrag(with event: NSEvent) {
-        guard !isDisposed, !ignoresMouseEvents, isVisible,
-              event.type == .leftMouseDown, geometryInteraction == nil else { return }
-        beginGeometryInteraction(.dragging)
-        guard !isDisposed, geometryInteraction == .dragging else { return }
-
-        // Window Server dragging returns immediately and may not deliver mouseUp.
-        // Keep this fallback only for the gesture, rather than ending on return.
-        let timer = Timer(timeInterval: 0.03, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, self.geometryInteraction == .dragging else { return }
-                if NSEvent.pressedMouseButtons & 1 == 0 || self.ignoresMouseEvents || !self.isVisible {
-                    self.finishGeometryInteraction()
-                }
-            }
+        guard !isDisposed, !ignoresMouseEvents, isVisible, event.type == .leftMouseDown, geometryInteraction == nil else { return }
+        beginGeometryInteraction(.dragging); guard !isDisposed, geometryInteraction == .dragging else { return }
+        dragCompletionTimer = Timer.common(interval: 0.03, repeats: true) { [weak self] in
+            guard let self, geometryInteraction == .dragging else { return }
+            if NSEvent.pressedMouseButtons & 1 == 0 || ignoresMouseEvents || !isVisible { finishGeometryInteraction() }
         }
-        dragCompletionTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
         performDrag(with: event)
     }
 
     func startEdgeResize(_ event: NSEvent) {
-        guard !isDisposed, isVisible, !ignoresMouseEvents, geometryInteraction == nil,
-              currentState?.isFolded != true else { return }
-        resizeStart = (frame, convertPoint(toScreen: event.locationInWindow))
-        beginGeometryInteraction(.resizing)
+        guard !isDisposed, isVisible, !ignoresMouseEvents, geometryInteraction == nil, currentState?.isFolded != true else { return }
+        resizeStart = (frame, convertPoint(toScreen: event.locationInWindow)); beginGeometryInteraction(.resizing)
     }
 
     func dragEdge(_ edge: PanelResizeEdge, event: NSEvent) {
         guard let start = resizeStart else { return }
-        let pointer = convertPoint(toScreen: event.locationInWindow)
-        var rect = start.frame
-        let dx = pointer.x - start.pointer.x
-        let dy = pointer.y - start.pointer.y
-        if edge.contains(.left) {
-            rect.size.width = max(contentMinSize.width, start.frame.width - dx)
-            rect.origin.x = start.frame.maxX - rect.width
-        } else if edge.contains(.right) {
-            rect.size.width = max(contentMinSize.width, start.frame.width + dx)
-        }
-        if edge.contains(.bottom) {
-            rect.size.height = max(contentMinSize.height, start.frame.height - dy)
-            rect.origin.y = start.frame.maxY - rect.height
-        } else if edge.contains(.top) {
-            rect.size.height = max(contentMinSize.height, start.frame.height + dy)
-        }
-        if rect != frame { setFrame(rect, display: true) }
+        let p = convertPoint(toScreen: event.locationInWindow), dx = p.x - start.pointer.x, dy = p.y - start.pointer.y; var r = start.frame
+        if edge.contains(.left) { r.size.width = max(contentMinSize.width, start.frame.width - dx); r.origin.x = start.frame.maxX - r.width }
+        else if edge.contains(.right) { r.size.width = max(contentMinSize.width, start.frame.width + dx) }
+        if edge.contains(.bottom) { r.size.height = max(contentMinSize.height, start.frame.height - dy); r.origin.y = start.frame.maxY - r.height }
+        else if edge.contains(.top) { r.size.height = max(contentMinSize.height, start.frame.height + dy) }
+        if r != frame { setFrame(r, display: true) }
     }
 
-    func endEdgeResize() {
-        if resizeStart != nil { finishGeometryInteraction() }
-    }
-
-    func windowDidMove(_ notification: Notification) {
-        guard !isDisposed else { return }
-        positionLockRecovery()
-        guard !applyingPresentationFrame else { return }
-        actions.frameChanged(bodyFrame)
-    }
-
-    func windowDidResize(_ notification: Notification) {
-        guard !isDisposed else { return }
-        positionLockRecovery()
-        guard !applyingPresentationFrame else { return }
-        actions.frameChanged(bodyFrame)
-    }
-
-    func windowWillStartLiveResize(_ notification: Notification) {
-        guard !isDisposed, !ignoresMouseEvents, isVisible else { return }
-        beginGeometryInteraction(.resizing)
-    }
-
-    func windowDidEndLiveResize(_ notification: Notification) {
-        guard !isDisposed, geometryInteraction == .resizing else { return }
-        finishGeometryInteraction()
-    }
+    func endEdgeResize() { if resizeStart != nil { finishGeometryInteraction() } }
+    private func geometryDidChange() { guard !isDisposed else { return }; positionLockRecovery(); if !applyingPresentationFrame { actions.frameChanged(bodyFrame) } }
+    func windowDidMove(_ notification: Notification) { geometryDidChange() }
+    func windowDidResize(_ notification: Notification) { geometryDidChange() }
+    func windowWillStartLiveResize(_ notification: Notification) { if !isDisposed, !ignoresMouseEvents, isVisible { beginGeometryInteraction(.resizing) } }
+    func windowDidEndLiveResize(_ notification: Notification) { if !isDisposed, geometryInteraction == .resizing { finishGeometryInteraction() } }
 
     private func beginGeometryInteraction(_ interaction: GeometryInteraction) {
-        guard geometryInteraction == nil else { return }
-        presented?.dismissPopovers()
-        geometryInteraction = interaction
-        actions.geometryInteractionChanged(true)
+        guard geometryInteraction == nil else { return }; presented?.dismissPopovers(); geometryInteraction = interaction; actions.geometryInteractionChanged(true)
     }
-
     private func finishGeometryInteraction(reportFinalFrame: Bool = true, notify: Bool = true) {
-        resizeStart = nil
-        dragCompletionTimer?.invalidate()
-        dragCompletionTimer = nil
-        guard geometryInteraction != nil else { return }
-        // Reset before callbacks, which can synchronously apply another snapshot.
-        geometryInteraction = nil
-        if reportFinalFrame && !isDisposed { actions.frameChanged(bodyFrame) }
-        if notify { actions.geometryInteractionChanged(false) }
+        resizeStart = nil; dragCompletionTimer?.invalidate(); dragCompletionTimer = nil; guard geometryInteraction != nil else { return }; geometryInteraction = nil
+        if reportFinalFrame && !isDisposed { actions.frameChanged(bodyFrame) }; if notify { actions.geometryInteractionChanged(false) }
     }
-
-    func updateToolbar() {
-        chrome?.update(
-            isLocked: currentState?.isLocked ?? false,
-            automaticHiding: currentState?.automaticHiding ?? false,
-            automaticFolding: currentState?.automaticFolding ?? false
-        )
-    }
+    func updateToolbar() { chrome?.update(isLocked: currentState?.isLocked ?? false, automaticHiding: currentState?.automaticHiding ?? false, automaticFolding: currentState?.automaticFolding ?? false) }
 
     private func synchronizeLockRecovery() {
-        guard currentState?.isLocked == true, currentState?.isVisible == true, isVisible else {
-            hideLockRecovery()
-            return
-        }
-        if lockRecoveryPanel == nil {
-            lockRecoveryPanel = LockRecoveryPanel { [weak self] in
-                guard let self, !self.isDisposed,
-                      self.currentState?.isLocked == true,
-                      self.currentState?.isVisible == true else { return }
-                self.actions.unlock()
-            }
-        }
+        guard currentState?.isLocked == true, currentState?.isVisible == true, isVisible else { hideLockRecovery(); return }
+        if lockRecoveryPanel == nil { lockRecoveryPanel = LockRecoveryPanel { [weak self] in guard let self, !isDisposed, currentState?.isLocked == true, currentState?.isVisible == true else { return }; actions.unlock() } }
         guard let recovery = lockRecoveryPanel else { return }
-        recovery.collectionBehavior = collectionBehavior
-        positionLockRecovery()
-        recovery.alphaValue = alphaValue
-        recovery.button.restingOpacity = backgroundOpacity
-        if recovery.parent == nil { addChildWindow(recovery, ordered: .above) }
-        if !recovery.isVisible { recovery.orderFrontRegardless() }
+        recovery.collectionBehavior = collectionBehavior; positionLockRecovery(); recovery.alphaValue = alphaValue; recovery.button.restingOpacity = backgroundOpacity
+        if recovery.parent == nil { addChildWindow(recovery, ordered: .above) }; if !recovery.isVisible { recovery.orderFrontRegardless() }
     }
-
-    private func positionLockRecovery() {
-        // The hit surface exactly overlays the existing lock icon; it adds no visible control.
-        let icon = MiniWindowChromeView.lockControlFrame(for: chrome.bounds.width)
-        lockRecoveryPanel?.setFrame(convertToScreen(chrome.convert(icon, to: nil)), display: true)
-    }
-
-    private func hideLockRecovery() {
-        guard let recovery = lockRecoveryPanel else { return }
-        recovery.orderOut(nil)
-        if recovery.parent != nil { removeChildWindow(recovery) }
-    }
+    private func positionLockRecovery() { lockRecoveryPanel?.setFrame(convertToScreen(chrome.convert(MiniWindowChromeView.lockControlFrame(for: chrome.bounds.width), to: nil)), display: true) }
+    private func hideLockRecovery() { guard let recovery = lockRecoveryPanel else { return }; recovery.orderOut(nil); if recovery.parent != nil { removeChildWindow(recovery) } }
 
     func applyDefaults(_ preferences: AppPreferences) {
         guard !isDisposed else { return }
-        cancelGeometryInteraction()
-        settingsPanel.performClose(nil)
-        revealingToolbar = false
-        backgroundOpacity = preferences.backgroundOpacity
-        contentOpacity = preferences.contentOpacity
-        applyTransparency()
+        cancelGeometryInteraction(); settingsPanel.performClose(nil); revealingToolbar = false
+        backgroundOpacity = preferences.backgroundOpacity; contentOpacity = preferences.contentOpacity; applyTransparency()
         actions.transparencyRecoveryChanged(max(backgroundOpacity, contentOpacity) <= 0.05)
-        if let visible = (screen ?? NSScreen.main)?.visibleFrame {
-            let width = min(preferences.width, visible.width)
-            let height = min(preferences.height, visible.height)
-            let expanded = currentState?.frame.insetBy(dx: -4, dy: -4) ?? frame
-            let target = NSRect(x: min(max(expanded.minX, visible.minX), visible.maxX - width),
-                                y: min(max(expanded.maxY - height, visible.minY), visible.maxY - height),
-                                width: width, height: height)
-            actions.frameChanged(target.insetBy(dx: 4, dy: 4))
+        if let vis = (screen ?? NSScreen.main)?.visibleFrame {
+            let w = min(preferences.width, vis.width), h = min(preferences.height, vis.height), exp = currentState?.frame.insetBy(dx: -4, dy: -4) ?? frame
+            actions.frameChanged(NSRect(x: min(max(exp.minX, vis.minX), vis.maxX - w), y: min(max(exp.maxY - h, vis.minY), vis.maxY - h), width: w, height: h).insetBy(dx: 4, dy: 4))
         }
     }
 
     func setEmphasis(_ emphasis: WindowGroupController.Emphasis) {
-        guard !isDisposed, self.emphasis != emphasis else { return }
-        self.emphasis = emphasis
+        guard !isDisposed, self.emphasis != emphasis else { return }; self.emphasis = emphasis
         alphaValue = (currentState?.opacity ?? 1) * (emphasis == .dimmed ? 0.22 : 1)
-        (contentView as? PanelShadowView)?.highlighted = emphasis == .highlighted
-        applyTransparency()
-        if emphasis == .highlighted && isVisible { orderFrontRegardless() }
-        synchronizeLockRecovery()
+        (contentView as? PanelShadowView)?.highlighted = emphasis == .highlighted; applyTransparency()
+        if emphasis == .highlighted && isVisible { orderFrontRegardless() }; synchronizeLockRecovery()
     }
-
     private func applyTransparency() {
-        (contentView as? PanelShadowView)?.shadowStrength = backgroundOpacity
-        let highlighted = emphasis == .highlighted
-        chrome.setContentOpacity(background: highlighted ? max(0.9, backgroundOpacity) : backgroundOpacity,
-                                 content: highlighted ? max(0.9, contentOpacity) : contentOpacity,
-                                 revealToolbar: revealingToolbar)
+        (contentView as? PanelShadowView)?.shadowStrength = backgroundOpacity; let hi = emphasis == .highlighted
+        chrome.setContentOpacity(background: hi ? max(0.9, backgroundOpacity) : backgroundOpacity, content: hi ? max(0.9, contentOpacity) : contentOpacity, revealToolbar: revealingToolbar)
     }
 
-    func revealTransparencySettings() {
-        revealingToolbar = true
-        applyTransparency()
-        if !settingsPanel.isVisible { showSettings(from: chrome.windowButton) }
-    }
-
-    private func settingsHoverChanged(_ entered: Bool) {
-        if entered {
-            cancelSettingsClose()
-            showSettings(from: chrome.windowButton)
-        } else {
-            scheduleSettingsClose()
-        }
-    }
-
-    private func cancelSettingsClose() {
-        settingsCloseTimer?.invalidate()
-        settingsCloseTimer = nil
-    }
-
+    func revealTransparencySettings() { revealingToolbar = true; applyTransparency(); if !settingsPanel.isVisible { showSettings(from: chrome.windowButton) } }
+    private func settingsHoverChanged(_ entered: Bool) { if entered { cancelSettingsClose(); showSettings(from: chrome.windowButton) } else { scheduleSettingsClose() } }
+    private func cancelSettingsClose() { settingsCloseTimer?.invalidate(); settingsCloseTimer = nil }
     private func scheduleSettingsClose() {
-        guard settingsPanel.isVisible else { return }
-        cancelSettingsClose()
-        let timer = Timer(timeInterval: 0.18, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, self.settingsPanel.isVisible else { return }
-                self.settingsCloseTimer = nil
-                if NSEvent.pressedMouseButtons != 0 {
-                    self.scheduleSettingsClose()
-                    return
-                }
-                let pointer = NSEvent.mouseLocation
-                let button = self.chrome.windowButton
-                let buttonFrame = self.convertToScreen(button.convert(button.bounds, to: nil))
-                if !buttonFrame.insetBy(dx: -4, dy: -6).contains(pointer)
-                    && !self.settingsPanel.frame.insetBy(dx: -4, dy: -6).contains(pointer) {
-                    self.settingsPanel.performClose(nil)
-                }
-            }
+        guard settingsPanel.isVisible else { return }; cancelSettingsClose()
+        settingsCloseTimer = Timer.common(interval: 0.18) { [weak self] in
+            guard let self, settingsPanel.isVisible else { return }; settingsCloseTimer = nil
+            if NSEvent.pressedMouseButtons != 0 { scheduleSettingsClose(); return }
+            let ptr = NSEvent.mouseLocation, btn = chrome.windowButton, btnRect = convertToScreen(btn.convert(btn.bounds, to: nil)).insetBy(dx: -4, dy: -6)
+            if !btnRect.contains(ptr) && !settingsPanel.frame.insetBy(dx: -4, dy: -6).contains(ptr) { settingsPanel.performClose(nil) }
         }
-        settingsCloseTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
     }
 
-    /// Hovering the settings icon opens the two opacity sliders.
     private func showSettings(from sender: NSView) {
-        guard !isDisposed, currentState?.isLocked != true else { return }
-        cancelSettingsClose()
-        guard !settingsPanel.isVisible else { return }
+        guard !isDisposed, currentState?.isLocked != true else { return }; cancelSettingsClose(); guard !settingsPanel.isVisible else { return }
         chrome.dismissTooltip()
-        settingsPanel.onPointerEntered = { [weak self] in self?.cancelSettingsClose() }
-        settingsPanel.onPointerExited = { [weak self] in self?.scheduleSettingsClose() }
+        settingsPanel.onPointerEntered = { [weak self] in self?.cancelSettingsClose() }; settingsPanel.onPointerExited = { [weak self] in self?.scheduleSettingsClose() }
         settingsPanel.onDismiss = { [weak self] in
-            guard let self else { return }
-            self.cancelSettingsClose()
-            self.chrome.setSettingsPanelOpen(false)
-            guard !self.isDisposed else { return }
-            self.revealingToolbar = false
-            self.applyTransparency()
+            guard let self else { return }; cancelSettingsClose(); chrome.setSettingsPanelOpen(false); guard !isDisposed else { return }; revealingToolbar = false; applyTransparency()
         }
-        settingsPanel.contentViewController = WindowSettingsController(
-            background: backgroundOpacity,
-            content: contentOpacity,
-            changed: { [weak self] background, content in
-                guard let self, !self.isDisposed else { return }
-                self.backgroundOpacity = background
-                self.contentOpacity = content
-                self.applyTransparency()
-                self.actions.transparencyRecoveryChanged(max(background, content) <= 0.05)
-            }
-        )
-        // Recovery may open settings while its toolbar button is still tucked away.
-        // Lay out the expanded controls before using that button as the anchor.
-        chrome.setSettingsPanelOpen(true)
-        chrome.layoutSubtreeIfNeeded()
-        settingsPanel.show(below: sender)
+        settingsPanel.contentViewController = WindowSettingsController(background: backgroundOpacity, content: contentOpacity) { [weak self] bg, fg in
+            guard let self, !isDisposed else { return }; backgroundOpacity = bg; contentOpacity = fg; applyTransparency(); actions.transparencyRecoveryChanged(max(bg, fg) <= 0.05)
+        }
+        chrome.setSettingsPanelOpen(true); chrome.layoutSubtreeIfNeeded(); settingsPanel.show(below: sender)
         if !settingsPanel.isVisible { chrome.setSettingsPanelOpen(false) }
     }
 
+    private var tabs: [WindowTab] { windowTabs.tabs }
+    func confirmCanClose() -> Bool { pages.notes.confirmCanClose(documentIDs: Set(tabs.compactMap { $0.notes?.noteID })) }
+    func showHome() { chrome.showHome() }
+    func addTab() { if canManageTabs { activate(windowTabs.add()) } }
+    func selectTab(number: Int) { if canManageTabs, let t = windowTabs.tab(number: number) { activate(t) } }
+    func moveTab(number: Int, to index: Int) { if canManageTabs, windowTabs.move(number: number, to: index) { refreshTabs() } }
+    func containsNote(_ id: UUID) -> Bool { tabs.contains { $0.notes?.noteID == id } }
+    func revealNote(_ id: UUID) { if canManageTabs, let tab = tabs.first(where: { $0.notes?.noteID == id }) { showNotes(in: tab) } }
+    func isPresenting(_ page: TabPage) -> Bool { !isDisposed && presented === page }
+    func pageTitleChanged(_ page: TabPage) { if !isDisposed { refreshTabs() } }
+    func noteIsOpenElsewhere(_ id: UUID) -> Bool { tabs.contains { $0.notes?.noteID == id } || actions.noteIsOpenElsewhere(id) }
+    func refreshTabs() {
+        guard !isDisposed else { return }; if !tabs.contains(where: { $0.notes != nil }) { noteChanges = nil }
+        chrome.setTabs(tabs.map { ChromeTab(number: $0.number, title: $0.title, kind: $0.page) }, selected: selected.number)
+    }
+
+    private func observeNoteTitles() {
+        guard noteChanges == nil else { return }
+        noteChanges = pages.notes.objectWillChange.sink { [weak self] in
+            guard let self, !isDisposed, !noteRefreshPending else { return }; noteRefreshPending = true
+            DispatchQueue.main.async { [weak self] in self?.noteRefreshPending = false; self?.refreshTabs() }
+        }
+    }
+
+    var resourceSources: WindowResourceSources {
+        var sources = WindowResourceSources(), books = Set<String>()
+        for tab in tabs {
+            for page in tab.pages.values {
+                if let t = page as? TerminalPage, t.shellPID > 0 { sources.terminalPIDs.append(t.shellPID) }
+                else if let b = page as? BrowserPage, let pid = b.webProcessID { sources.webPIDs.append(pid) }
+                else if let n = page as? NovelPage, let id = n.bookID, books.insert(id).inserted { sources.textBytes += n.retainedTextBytes }
+            }
+        }
+        return sources
+    }
+    var busyTerminalTitles: [String] { CloseGuard.busyTitles(tabs.compactMap { $0.terminal.map { CloseGuard.Terminal(title: $0.title, busy: $0.isBusy) } }) }
+
+    func confirmEndingJobs(_ message: String, button: String, proceed: @escaping () -> Void) {
+        guard !isDisposed, attachedSheet == nil else { return }; makeKeyAndOrderFront(nil)
+        NSAlert.make(L("终端中有任务正在运行"), message, buttons: [button, L("取消")]).beginSheetModal(for: self) { if $0 == .alertFirstButtonReturn { proceed() } }
+    }
+
+    func closeTab(number: Int) {
+        guard canManageTabs, let tab = windowTabs.tab(number: number) else { return }
+        if let t = tab.terminal, t.isBusy, let msg = CloseGuard.message(busy: [t.title]) {
+            confirmEndingJobs(msg, button: L("结束并关闭")) { [weak self, weak tab] in if let self, let tab, canManageTabs { performCloseTab(number: tab.number) } }; return
+        }
+        performCloseTab(number: number)
+    }
+
+    private func performCloseTab(number: Int) {
+        guard canManageTabs, let tab = windowTabs.tab(number: number),
+              pages.notes.confirmCanClose(documentIDs: Set([tab.notes?.noteID].compactMap { $0 })),
+              let removal = windowTabs.remove(number: number) else { return }
+        switch removal.next {
+        case .background: removal.removed.dispose(); refreshTabs()
+        case .selectNext(let next), .replacedWithHome(let next): makeFirstResponder(nil); presented = nil; removal.removed.dispose(); activate(next)
+        }
+    }
+
+    private func activate(_ tab: WindowTab) {
+        let page = tab.current; if presented === page { presented?.commitEditing() } else { presented?.willDeactivate() }
+        makeFirstResponder(nil); windowTabs.select(tab); presented = page
+        if let page {
+            switch page.surface { case .terminal: chrome.showTerminal(page.view); case .reading: chrome.showReadingSurface(page.view) }
+            makeKeyAndOrderFront(nil); page.didActivate(); page.windowVisibilityChanged(currentState?.isVisible == true)
+        } else { showHome() }
+        if tab.notes != nil { observeNoteTitles() }; refreshTabs(); updateToolbar()
+    }
+
+    func handleTabKeyEquivalent(_ event: NSEvent) -> Bool {
+        guard canManageTabs, isKeyWindow, attachedSheet == nil else { return false }
+        let mod = event.modifierFlags.intersection([.command, .option, .control, .shift]), key = event.charactersIgnoringModifiers?.lowercased()
+        if tabs.count > 1 {
+            if mod == .command, let key, let d = Int(key), let t = windowTabs.tab(forShortcutDigit: d) { activate(t); return true }
+            let step: Int = switch (mod, key) {
+            case (.control, _) where event.keyCode == 48: 1
+            case ([.control, .shift], _) where event.keyCode == 48: -1
+            case ([.command, .shift], "]"), ([.command, .shift], "}"): 1
+            case ([.command, .shift], "["), ([.command, .shift], "{"): -1
+            default: 0
+            }
+            if step != 0, let t = windowTabs.neighbor(step: step) { activate(t); return true }
+        }
+        if let page = selected.current, page.handleKeyEquivalent(key, modifiers: mod, event: event) { return true }
+        guard mod == .command else { return false }
+        switch key {
+        case "t": addTab(); return true
+        case "w": closeTab(number: selected.number); return true
+        case "[" where selected.page != nil: goBack(); return true
+        case "]" where selected.forwardPage != nil || selected.current?.handlesForward == true: goForward(); return true
+        default: return false
+        }
+    }
+
+    private func goBack() {
+        if let page = selected.current, page.canGoBackWithin { page.goBackWithin(); return }
+        selected.forwardPage = selected.page
+        if let page = selected.current, page.isFinished { selected.pages[page.kind] = nil; if presented === page { presented = nil }; page.dispose(); selected.forwardPage = nil }
+        selected.page = nil; activate(selected)
+    }
+    private func goForward() {
+        if let page = selected.current, page.handlesForward { page.goForwardWithin(); return }
+        if selected.page == nil, let target = selected.forwardPage { openPage(target) }
+    }
+    func revealUnsavedNote() {
+        guard canManageTabs, let doc = pages.notes.list().first(where: { $0.isDirty && $0.errorMessage != nil }) else { return }
+        if let existing = tabs.first(where: { $0.notes?.noteID == doc.id }) { showNotes(in: existing) }
+        else { addTab(); openPage(.notes); if let page = selected.notes { openNote(doc, from: page) } }
+    }
+    func showNotes(in tab: WindowTab) { tab.notes?.session.showingList = false; tab.page = .notes; activate(tab); tab.notes?.reveal() }
+    func openPage(_ kind: PageKind) {
+        guard canManageTabs else { return }
+        let tab = selected, existing = tab.pages[kind], page = existing ?? pages.make(kind, host: self, frame: chrome.bounds)
+        tab.pages[kind] = page; tab.page = kind; activate(tab); if existing == nil { page.didOpen() }
+    }
+    func pageFinished(_ page: TabPage) {
+        guard !isDisposed, let tab = tabs.first(where: { $0.pages[page.kind] === page }) else { return }
+        tab.pages[page.kind] = nil; if tab.forwardPage == page.kind { tab.forwardPage = nil }
+        if tab.page == page.kind { tab.page = nil; if selected === tab { presented = nil; makeFirstResponder(nil); showHome() } }
+        if selected === tab { updateToolbar() }; refreshTabs()
+    }
+    func openNote(_ document: NoteDocument, from page: NotesPage) {
+        if actions.focusNoteElsewhere(document.id) { return }
+        if let existing = tabs.first(where: { $0.notes !== page && $0.notes?.noteID == document.id }) { showNotes(in: existing) } else { page.show(document); refreshTabs() }
+    }
+}
+
+private extension WindowTab { var notes: NotesPage? { pages[.notes] as? NotesPage }; var terminal: TerminalPage? { pages[.terminal] as? TerminalPage } }
+
+@MainActor
+private final class LockRecoveryPanel: NSPanel {
+    let button: ChromeButton
+    init(unlock: @escaping () -> Void) {
+        button = MiniWindowChromeView.makeLockRecoveryControl(unlock: unlock)
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 28, height: 28), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        title = L("取消穿透"); configureFloating(); isMovable = false; ignoresMouseEvents = false; contentView = button
+    }
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
 }
