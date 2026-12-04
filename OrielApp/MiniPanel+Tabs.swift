@@ -50,6 +50,11 @@ extension MiniPanel {
         activate(tab)
     }
 
+    func moveTab(number: Int, to index: Int) {
+        guard canManageTabs, windowTabs.move(number: number, to: index) else { return }
+        refreshTabs()
+    }
+
     /// Processes and text this window owns, read by the workspace resource sampler.
     var resourceSources: WindowResourceSources {
         var sources = WindowResourceSources()

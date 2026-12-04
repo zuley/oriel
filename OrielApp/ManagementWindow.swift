@@ -46,7 +46,6 @@ final class ManagementWindow: NSWindowController, NSWindowDelegate {
         window.isMovableByWindowBackground = true
         window.contentMinSize = NSSize(width: 720, height: 500)
         window.isReleasedWhenClosed = false
-        window.appearance = NSAppearance(named: .aqua)
         window.center()
         window.setFrameAutosaveName("OrielManagement")
         window.contentView = NSHostingView(rootView: ManagementView(model: model, state: state))

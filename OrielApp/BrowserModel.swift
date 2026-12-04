@@ -298,6 +298,13 @@ enum BrowserPages {
         .desktop a i img { display: none; width: 100%; height: 100%; object-fit: contain; }
         .desktop a i.loaded { background: #fff;
                               box-shadow: 0 1px 2px rgba(54,54,54,.18), 0 0 0 .5px rgba(54,54,54,.08); }
+        @media (prefers-color-scheme: dark) {
+            .desktop a i { box-shadow: 0 1px 3px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.12); }
+            .desktop a i.loaded { background: rgba(255,255,255,.92);
+                                  box-shadow: 0 1px 3px rgba(0,0,0,.45); }
+            .desktop a:hover i, .desktop a:active i {
+                box-shadow: 0 3px 8px rgba(0,0,0,.55), inset 0 1px 0 rgba(255,255,255,.16); }
+        }
         .desktop a i.loaded img { display: block; }
         .desktop a i .letter { position: absolute; inset: 0; display: flex; align-items: center;
                                justify-content: center; font-size: 19px; font-weight: 600;

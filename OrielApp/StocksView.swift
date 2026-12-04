@@ -2,6 +2,7 @@ import SwiftUI
 
 struct StocksView: View {
     @ObservedObject private var l10n = Localization.shared
+    @ObservedObject private var preferences = AppPreferences.shared
     @ObservedObject var list: StockWatchlist
     var onStockHover: (StockSymbol, Bool) -> Void = { _, _ in }
     @State private var compactSymbolID: String?
@@ -13,6 +14,8 @@ struct StocksView: View {
     @State private var editing = false
     @State private var sort: Column?
     @State private var ascending = false
+    @State private var removedUndo: (symbol: StockSymbol, index: Int)?
+    @State private var undoTask: Task<Void, Never>?
 
     private enum Column: String, CaseIterable {
         case price = "最新价", change = "涨跌额", percent = "涨跌幅"
@@ -27,8 +30,10 @@ struct StocksView: View {
         }
     }
 
-    private let up = Color(red: 0.86, green: 0.18, blue: 0.23)
-    private let down = Color(red: 0.03, green: 0.55, blue: 0.28)
+    private static let riseRed = Color(red: 0.88, green: 0.24, blue: 0.26)
+    private static let fallGreen = Color(red: 0.08, green: 0.62, blue: 0.34)
+    private var up: Color { preferences.stockColorScheme.isRedUp ? Self.riseRed : Self.fallGreen }
+    private var down: Color { preferences.stockColorScheme.isRedUp ? Self.fallGreen : Self.riseRed }
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var sorted: [StockSymbol] {
         guard let sort else { return list.symbols }
@@ -50,6 +55,10 @@ struct StocksView: View {
         .foregroundStyle(OrielPalette.text)
         .tint(OrielPalette.tint)
         .accentColor(OrielPalette.tint)
+        .onDisappear {
+            undoTask?.cancel()
+            undoTask = nil
+        }
     }
 
     private var compactQuote: some View {
@@ -106,32 +115,12 @@ struct StocksView: View {
                 GeometryReader { area in
                     ScrollView(area.size.height < 120 ? [.horizontal, .vertical] : .horizontal, showsIndicators: false) {
                         VStack(spacing: 0) {
-                            HStack(spacing: 2) {
-                                Button { editing.toggle() } label: {
-                                    HStack(spacing: 3) {
-                                        Text(editing ? L("完成") : L("我的自选"))
-                                        Image(systemName: editing ? "checkmark" : "chevron.down").font(.system(size: 8))
-                                    }
-                                }.help(L("管理自选股")).frame(maxWidth: .infinity, alignment: .leading)
-                                ForEach(Column.allCases, id: \.self) { col in
-                                    Button {
-                                        if sort == col { ascending.toggle() } else { sort = col; ascending = false }
-                                    } label: {
-                                        HStack(spacing: 2) {
-                                            Text(L(col.rawValue))
-                                            Image(systemName: sort == col ? (ascending ? "chevron.up" : "chevron.down") : "arrow.up.arrow.down")
-                                                .font(.system(size: 7))
-                                        }
-                                    }
-                                    .foregroundStyle(sort == col ? OrielPalette.text : OrielPalette.mutedText)
-                                    .frame(width: col == .percent ? 58 : 52, alignment: .trailing)
-                                }
-                            }
-                            .font(.system(size: 10)).padding(.horizontal, 7).frame(height: 26)
+                            headerRow
                             ScrollView {
                                 LazyVStack(spacing: 0) {
-                                    ForEach(sorted) { symbol in
-                                        quoteRow(symbol)
+                                    let rows = editing ? list.symbols : sorted
+                                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, symbol in
+                                        quoteRow(symbol, rowIndex: index, rowCount: rows.count)
                                             .background {
                                                 if !editing {
                                                     StockRowHoverArea { onStockHover(symbol, $0) }
@@ -139,16 +128,19 @@ struct StocksView: View {
                                                 }
                                             }
                                     }
-                                    if sorted.isEmpty { Text(L("搜索股票以加入自选")).foregroundStyle(OrielPalette.mutedText).padding(.vertical) }
+                                    if rows.isEmpty { Text(L("搜索股票以加入自选")).foregroundStyle(OrielPalette.mutedText).padding(.vertical) }
                                 }
                             }
                             HStack {
                                 Text(L("腾讯财经")).fontWeight(.medium)
                                 Spacer()
                                 Text(list.loading ? L("更新中…") : list.statusText)
-                            }.font(.system(size: 9)).foregroundStyle(OrielPalette.mutedText).padding(.horizontal, 7).frame(height: 20)
-                            Divider()
-                            quoteRow(.index, index: true).help(list.quotes[StockSymbol.index.id]?.asOf ?? "上证指数").background(Color.gray.opacity(0.06))
+                            }.font(.system(size: 9.5)).foregroundStyle(OrielPalette.mutedText).padding(.horizontal, 7).frame(height: 20)
+                            quoteRow(.index, index: true)
+                                .help(list.quotes[StockSymbol.index.id]?.asOf ?? L("上证指数"))
+                                .background(Color(nsColor: OrielPalette.field).opacity(0.7), in: RoundedRectangle(cornerRadius: 6))
+                                .padding(.horizontal, 4)
+                                .padding(.bottom, 3)
                         }
                         .frame(width: max(area.size.width, 246), height: max(area.size.height, 120))
                     }
@@ -158,24 +150,35 @@ struct StocksView: View {
                     LazyVStack(spacing: 0) {
                         ForEach(matches) { symbol in
                             let added = list.symbols.contains(where: { $0.id == symbol.id })
-                            Button {
-                                list.toggle(symbol)
-                            } label: {
-                                HStack(spacing: 5) {
-                                    badge(symbol)
-                                    Text(symbol.name).foregroundStyle(OrielPalette.text).lineLimit(1)
-                                    Text(symbol.code).foregroundStyle(OrielPalette.mutedText).font(.caption2)
-                                    Spacer()
-                                    Image(systemName: added ? "checkmark.circle.fill" : "plus.circle").foregroundStyle(Color.accentColor)
-                                }.padding(.horizontal, 7).frame(height: 28).contentShape(Rectangle())
-                            }
-                            .accessibilityLabel((added ? L("移除") : L("添加")) + symbol.name)
-                            .background(StockRowHoverArea { onStockHover(symbol, $0) })
-                            .onDisappear { onStockHover(symbol, false) }
+                            searchRow(symbol, added: added)
+                                .background(StockRowHoverArea { onStockHover(symbol, $0) })
+                                .onDisappear { onStockHover(symbol, false) }
                         }
                         if matches.isEmpty { Text(searchStatus).foregroundStyle(OrielPalette.mutedText).padding(.top, 10) }
                     }
                 }
+            }
+            if let undo = removedUndo {
+                HStack(spacing: 6) {
+                    Text(L("已移除 %@", undo.symbol.name))
+                        .font(.system(size: 11))
+                        .lineLimit(1)
+                        .foregroundStyle(OrielPalette.text)
+                    Spacer(minLength: 0)
+                    Button(L("撤销")) {
+                        undoTask?.cancel()
+                        undoTask = nil
+                        list.insert(undo.symbol, at: undo.index)
+                        removedUndo = nil
+                    }
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(OrielPalette.tint)
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 26)
+                .background(Color(nsColor: OrielPalette.field), in: RoundedRectangle(cornerRadius: 6))
+                .padding(.horizontal, 6)
+                .padding(.bottom, 4)
             }
         }
         .font(.system(size: 12)).buttonStyle(.plain)
@@ -196,30 +199,169 @@ struct StocksView: View {
         }
     }
 
+    private var headerRow: some View {
+        HStack(spacing: 2) {
+            HStack(spacing: 4) {
+                Text(editing ? L("管理自选股") : L("我的自选"))
+                    .lineLimit(1)
+                if !editing {
+                    Button { editing = true } label: {
+                        Image(systemName: "pencil")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(OrielPalette.mutedText)
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .help(L("管理自选股"))
+                    .accessibilityLabel(L("编辑"))
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if editing {
+                Button { editing = false } label: {
+                    Text(L("完成"))
+                        .fontWeight(.medium)
+                        .foregroundStyle(OrielPalette.tint)
+                        .padding(.horizontal, 6)
+                        .frame(height: 20)
+                        .contentShape(Rectangle())
+                }
+            } else {
+                ForEach(Column.allCases, id: \.self) { col in
+                    Button {
+                        if sort == col {
+                            if !ascending { ascending = true }
+                            else { sort = nil; ascending = false }
+                        } else {
+                            sort = col
+                            ascending = false
+                        }
+                    } label: {
+                        HStack(spacing: 2) {
+                            Text(L(col.rawValue))
+                            Image(systemName: sort == col ? (ascending ? "chevron.up" : "chevron.down") : "arrow.up.arrow.down")
+                                .font(.system(size: 8))
+                        }
+                    }
+                    .foregroundStyle(sort == col ? OrielPalette.text : OrielPalette.mutedText)
+                    .frame(width: col == .percent ? 58 : 52, alignment: .trailing)
+                    .help(sort == col ? (ascending ? L("升序 · 点击恢复默认") : L("降序 · 点击切换升序")) : L("点击排序"))
+                }
+            }
+        }
+        .font(.system(size: 10)).padding(.horizontal, 7).frame(height: 26)
+    }
+
+    @ViewBuilder
+    private func searchRow(_ symbol: StockSymbol, added: Bool) -> some View {
+        if added {
+            HStack(spacing: 5) {
+                badge(symbol)
+                Text(symbol.name).foregroundStyle(OrielPalette.text).lineLimit(1)
+                Text(symbol.code).foregroundStyle(OrielPalette.mutedText).font(.caption2)
+                Spacer()
+                Text(L("已添加"))
+                    .font(.system(size: 10))
+                    .foregroundStyle(OrielPalette.mutedText)
+                Button { removeSymbol(symbol) } label: {
+                    Image(systemName: "minus.circle")
+                        .foregroundStyle(OrielPalette.mutedText)
+                        .frame(width: 22, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(L("移除") + symbol.name)
+                .help(L("移除"))
+            }
+            .padding(.horizontal, 7).frame(height: 28)
+        } else {
+            Button {
+                if removedUndo?.symbol.id == symbol.id {
+                    undoTask?.cancel()
+                    undoTask = nil
+                    removedUndo = nil
+                }
+                list.add(symbol)
+            } label: {
+                HStack(spacing: 5) {
+                    badge(symbol)
+                    Text(symbol.name).foregroundStyle(OrielPalette.text).lineLimit(1)
+                    Text(symbol.code).foregroundStyle(OrielPalette.mutedText).font(.caption2)
+                    Spacer()
+                    Image(systemName: "plus.circle").foregroundStyle(OrielPalette.tint)
+                }.padding(.horizontal, 7).frame(height: 28).contentShape(Rectangle())
+            }
+            .accessibilityLabel(L("添加") + symbol.name)
+        }
+    }
+
+    private func removeSymbol(_ symbol: StockSymbol) {
+        guard let index = list.remove(symbol) else { return }
+        removedUndo = (symbol, index)
+        undoTask?.cancel()
+        undoTask = Task {
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            removedUndo = nil
+        }
+    }
+
+    private func moveSymbol(at index: Int, by delta: Int) {
+        let target = index + delta
+        guard list.symbols.indices.contains(index), list.symbols.indices.contains(target) else { return }
+        list.move(fromOffsets: IndexSet(integer: index), toOffset: delta > 0 ? target + 1 : target)
+    }
+
     private func badge(_ symbol: StockSymbol) -> some View {
-        Text(symbol.market).font(.system(size: 7, weight: .bold))
-            .foregroundStyle(.white).padding(.horizontal, 2).padding(.vertical, 1)
-            .background(symbol.market == "HK" ? Color.orange : symbol.market == "US" ? Color.blue : up,
+        Text(symbol.market).font(.system(size: 8, weight: .bold))
+            .foregroundStyle(.white).padding(.horizontal, 2.5).padding(.vertical, 1)
+            .background(symbol.market == "HK" ? Color.orange : symbol.market == "US" ? Color.blue : Self.riseRed,
                         in: RoundedRectangle(cornerRadius: 2))
     }
 
-    private func quoteRow(_ symbol: StockSymbol, index: Bool = false) -> some View {
+    private func quoteRow(_ symbol: StockSymbol, index: Bool = false, rowIndex: Int = 0, rowCount: Int = 0) -> some View {
         let quote = list.quotes[symbol.id]
         let move = Double(quote?.change ?? "") ?? 0
         let ink = move > 0 ? up : (move < 0 ? down : .primary)
         return HStack(spacing: 2) {
-            HStack(spacing: 3) {
+            HStack(spacing: 4) {
                 if !index {
                     if editing {
-                        Button { list.toggle(symbol) } label: { Image(systemName: "minus.circle.fill").foregroundStyle(up) }
-                            .accessibilityLabel(L("移除") + symbol.name)
+                        Button { removeSymbol(symbol) } label: {
+                            Image(systemName: "minus.circle.fill")
+                                .foregroundStyle(Self.riseRed)
+                                .frame(width: 18, height: 20)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel(L("移除") + symbol.name)
                     } else { badge(symbol) }
                 }
-                Text(symbol.name).foregroundStyle(OrielPalette.text).lineLimit(1)
+                Text(index ? L(symbol.name) : symbol.name).foregroundStyle(OrielPalette.text).lineLimit(1)
             }.frame(maxWidth: .infinity, alignment: .leading)
-            Text(quote?.price ?? "—").frame(width: 52, alignment: .trailing)
-            Text(signed(quote?.change)).frame(width: 52, alignment: .trailing)
-            Text(quote.map { signed($0.percent) + "%" } ?? "—").frame(width: 58, alignment: .trailing)
+            if editing && !index {
+                HStack(spacing: 4) {
+                    Button { moveSymbol(at: rowIndex, by: -1) } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 10, weight: .medium))
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .disabled(rowIndex <= 0)
+                    .foregroundStyle(rowIndex <= 0 ? Color(nsColor: OrielPalette.disabled) : OrielPalette.mutedText)
+                    .accessibilityLabel(L("上移"))
+                    Button { moveSymbol(at: rowIndex, by: 1) } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .medium))
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .disabled(rowIndex + 1 >= rowCount)
+                    .foregroundStyle(rowIndex + 1 >= rowCount ? Color(nsColor: OrielPalette.disabled) : OrielPalette.mutedText)
+                    .accessibilityLabel(L("下移"))
+                }
+            } else {
+                Text(quote?.price ?? "—").frame(width: 52, alignment: .trailing)
+                Text(signed(quote?.change)).frame(width: 52, alignment: .trailing)
+                Text(quote.map { signed($0.percent) + "%" } ?? "—").frame(width: 58, alignment: .trailing)
+            }
         }
         .monospacedDigit().foregroundStyle(ink)
         .padding(.horizontal, 7).frame(height: index ? 24 : 28)

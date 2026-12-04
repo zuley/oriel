@@ -114,6 +114,13 @@ final class ChromeHomeView: NSView {
         }
     }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        welcome.attributedStringValue = Self.welcomeText()
+        for tile in tiles { tile.button.needsDisplay = true }
+        needsDisplay = true
+    }
+
     @objc private func tilePressed(_ sender: HomeTileButton) { onOpenPage?(sender.kind) }
 
     // MARK: Drag a book onto the novel tile
@@ -209,8 +216,9 @@ final class ChromeHomeView: NSView {
 /// A launcher tile: icon above its name, or the icon alone in small windows.
 @MainActor
 private final class HomeTileButton: NSButton {
-    private static let restingColor = OrielPalette.field.blended(withFraction: 0.25, of: OrielPalette.sidebar)
-        ?? OrielPalette.field
+    private var restingColor: NSColor {
+        OrielPalette.field.blended(withFraction: 0.25, of: OrielPalette.sidebar) ?? OrielPalette.field
+    }
     let kind: PageKind
     var compact = false { didSet { needsDisplay = true } }
     /// A quiet gray tile follows the window's background opacity, as the toolbar does.
@@ -274,7 +282,7 @@ private final class HomeTileButton: NSButton {
     override var focusRingMaskBounds: NSRect { bounds }
 
     override func draw(_ dirtyRect: NSRect) {
-        Self.restingColor.withAlphaComponent(restingFill).setFill()
+        restingColor.withAlphaComponent(restingFill).setFill()
         shape.fill()
         if isEnabled && (hovered || isHighlighted || dropTarget) {
             (dropTarget ? OrielPalette.selection

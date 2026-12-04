@@ -119,4 +119,17 @@ final class WindowTabsTests: XCTestCase {
         XCTAssertEqual(tabs.neighbor(step: -1)?.number, 3)
         XCTAssertNil(WindowTabs().neighbor(step: 1), "One tab: nothing to cycle.")
     }
+
+    func testMoveReordersTabsAndPreservesSelection() {
+        let tabs = make(4) // 1 2 3 [4]
+        XCTAssertTrue(tabs.move(number: 4, to: 1))
+        XCTAssertEqual(tabs.tabs.map(\.number), [1, 4, 2, 3])
+        XCTAssertEqual(tabs.selected.number, 4)
+
+        XCTAssertTrue(tabs.move(number: 1, to: 99))
+        XCTAssertEqual(tabs.tabs.map(\.number), [4, 2, 3, 1])
+        XCTAssertFalse(tabs.move(number: 4, to: 0))
+        XCTAssertFalse(tabs.move(number: 999, to: 0))
+        XCTAssertFalse(WindowTabs().move(number: 1, to: 0))
+    }
 }

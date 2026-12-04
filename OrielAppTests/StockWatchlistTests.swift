@@ -53,6 +53,38 @@ final class StockWatchlistTests: XCTestCase {
         XCTAssertFalse(list.loading)
     }
 
+    func testAddRemoveInsertAndMovePreserveOrderAndPersist() async throws {
+        let source = QuoteSource()
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let list = StockWatchlist(defaults: defaults) { symbols in await source.load(symbols) }
+        defer { list.setVisible(false) }
+
+        let apple = StockSymbol(id: "usAAPL", name: "Apple")
+        list.add(apple)
+        list.add(apple) // duplicate add is ignored
+        XCTAssertEqual(list.symbols.filter { $0.id == "usAAPL" }.count, 1)
+        try await settled(list)
+
+        let targetIndex = 2
+        let target = list.symbols[targetIndex]
+        XCTAssertEqual(list.remove(target), targetIndex)
+        XCTAssertFalse(list.symbols.contains(target))
+        try await settled(list)
+
+        list.insert(target, at: targetIndex)
+        XCTAssertEqual(list.symbols[targetIndex], target)
+        try await settled(list)
+
+        let first = list.symbols[0]
+        list.move(fromOffsets: IndexSet(integer: 0), toOffset: 2)
+        XCTAssertEqual(list.symbols[1], first)
+
+        let reloaded = StockWatchlist(defaults: defaults) { symbols in await source.load(symbols) }
+        XCTAssertEqual(reloaded.symbols, list.symbols)
+    }
+
     private func settled(_ list: StockWatchlist) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(3))
         while list.loading, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }

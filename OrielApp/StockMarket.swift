@@ -16,6 +16,14 @@ struct StockSymbol: Identifiable, Codable, Equatable, Sendable {
     ]
 }
 
+enum StockColorScheme: String, CaseIterable, Identifiable {
+    case redUp = "红涨绿跌"
+    case greenUp = "绿涨红跌"
+
+    var id: String { rawValue }
+    var isRedUp: Bool { self == .redUp }
+}
+
 struct StockQuote: Sendable {
     let providerCode: String
     let price: String
@@ -247,6 +255,44 @@ final class StockWatchlist: ObservableObject {
         } else {
             symbols.append(symbol)
         }
+        persistAndRefresh()
+    }
+
+    func add(_ symbol: StockSymbol) {
+        guard !symbols.contains(where: { $0.id == symbol.id }) else { return }
+        symbols.append(symbol)
+        persistAndRefresh()
+    }
+
+    @discardableResult
+    func remove(_ symbol: StockSymbol) -> Int? {
+        guard let index = symbols.firstIndex(where: { $0.id == symbol.id }) else { return nil }
+        symbols.remove(at: index)
+        persistAndRefresh()
+        return index
+    }
+
+    func insert(_ symbol: StockSymbol, at index: Int) {
+        guard !symbols.contains(where: { $0.id == symbol.id }) else { return }
+        let clamped = min(max(0, index), symbols.count)
+        symbols.insert(symbol, at: clamped)
+        persistAndRefresh()
+    }
+
+    func move(fromOffsets source: IndexSet, toOffset destination: Int) {
+        let count = symbols.count
+        let moving = source.sorted().compactMap { symbols.indices.contains($0) ? symbols[$0] : nil }
+        guard !moving.isEmpty else { return }
+        for index in source.sorted(by: >) where symbols.indices.contains(index) {
+            symbols.remove(at: index)
+        }
+        let shifted = destination - source.filter { $0 < destination }.count
+        let target = min(max(0, shifted), count - moving.count)
+        symbols.insert(contentsOf: moving, at: target)
+        defaults.set(try? JSONEncoder().encode(symbols), forKey: key)
+    }
+
+    private func persistAndRefresh() {
         defaults.set(try? JSONEncoder().encode(symbols), forKey: key)
         lastQuoteUpdate = nil
         refresh()

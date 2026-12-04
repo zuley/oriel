@@ -61,6 +61,18 @@ final class WindowTabs {
         selected = tab
     }
 
+    /// Move a tab to a new index while keeping the current selection unchanged.
+    @discardableResult
+    func move(number: Int, to targetIndex: Int) -> Bool {
+        guard tabs.count > 1,
+              let from = tabs.firstIndex(where: { $0.number == number }) else { return false }
+        let clamped = min(max(0, targetIndex), tabs.count - 1)
+        guard from != clamped else { return false }
+        let tab = tabs.remove(at: from)
+        tabs.insert(tab, at: clamped)
+        return true
+    }
+
     /// Remove a tab (the caller disposes it). The right neighbor follows a closed
     /// selected tab, else the left one; closing the last tab leaves a new home tab.
     func remove(number: Int) -> (removed: WindowTab, next: AfterRemoval)? {

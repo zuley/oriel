@@ -87,7 +87,7 @@ enum L10n {
         // MARK: App menu, window actions
         "打开 Oriel": "Open Oriel",
         "新建小窗": "New Mini Window",
-        "恢复小窗": "Restore Mini Windows",
+        "重置小窗": "Reset Mini Windows",
         "退出 Oriel": "Quit Oriel",
         "Oriel · 半窗": "Oriel · Mini Windows",
         "设置…": "Settings…",
@@ -139,6 +139,12 @@ enum L10n {
         "通用": "General",
         "语言": "Language",
         "跟随系统": "Follow System",
+        "外观": "Appearance",
+        "浅色": "Light",
+        "深色": "Dark",
+        "行情配色": "Quote Colors",
+        "红涨绿跌": "Red Up / Green Down",
+        "绿涨红跌": "Green Up / Red Down",
         "切换后立即生效，无需重启。": "Changes apply immediately, no restart needed.",
         "启动时打开主界面": "Open management window at launch",
         "新小窗默认值": "New Mini Window Defaults",
@@ -429,6 +435,16 @@ enum L10n {
         "正在搜索…": "Searching…",
         "没有匹配的股票": "No matching stocks",
         "搜索失败，点刷新重试": "Search failed, tap refresh to retry",
+        "编辑": "Edit",
+        "已添加": "Added",
+        "已移除 %@": "Removed %@",
+        "撤销": "Undo",
+        "上移": "Move Up",
+        "下移": "Move Down",
+        "上证指数": "SSE Composite",
+        "降序 · 点击切换升序": "Descending · Click for ascending",
+        "升序 · 点击恢复默认": "Ascending · Click to reset order",
+        "点击排序": "Click to sort",
     ]
 
     /// Multi-line export readme. Kept out of the literal table because a long

@@ -12,6 +12,7 @@ final class BrowserAddressLayoutTests: XCTestCase {
                                   bookmarks: BrowserBookmarks(defaults: defaults), defaults: defaults)
         let panel = NSPanel(contentRect: browser.frame, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
+        panel.appearance = NSAppearance(named: .aqua)
         panel.isReleasedWhenClosed = false
         panel.contentView = browser
         defer { browser.dispose(); panel.close() }

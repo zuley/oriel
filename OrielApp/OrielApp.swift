@@ -12,7 +12,7 @@ struct OrielApp: App {
             Button(L("新建小窗")) { model.create() }
             Divider()
             if !model.windows.isEmpty {
-                Menu(L("恢复小窗")) {
+                Menu(L("重置小窗")) {
                     ForEach(model.windows) { window in
                         RecoveryMenuItem(window: window)
                     }
@@ -64,8 +64,7 @@ private struct RecoveryMenuItem: View {
     @ObservedObject var window: MiniWindowSession
     var body: some View {
         Button(window.name) {
-            if window.needsTransparencyRecovery { window.findWindow() }
-            else { window.recover() }
+            window.resetToDefaults()
         }
     }
 }
@@ -86,7 +85,7 @@ private struct IndividualWindowActions: View {
         Toggle(L("悬停展开"), isOn: Binding(get: { window.snapshot?.automaticFolding ?? false }, set: window.setAutomaticFolding))
         Toggle(L("边缘唤醒"), isOn: Binding(get: { window.snapshot?.automaticHiding ?? false }, set: window.setAutomaticHiding))
         Toggle(L("在所有桌面显示"), isOn: Binding(get: { window.appearsOnAllSpaces }, set: window.setAppearsOnAllSpaces))
-        Button(L("恢复小窗")) { window.recover() }
+        Button(L("重置小窗")) { window.resetToDefaults() }
         Button(L("关闭小窗")) { window.close() }
     }
 }
@@ -94,6 +93,7 @@ private struct IndividualWindowActions: View {
 @MainActor
 final class OrielAppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillFinishLaunching(_ notification: Notification) {
+        OrielPalette.applyAppearance(AppModel.shared.preferences.appearance)
         if AppModel.shared.preferences.openAtLaunch { NSApp.setActivationPolicy(.regular) }
     }
 

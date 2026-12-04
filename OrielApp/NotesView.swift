@@ -616,6 +616,14 @@ final class NotesTextView: NSTextView {
         }
         return super.performKeyEquivalent(with: event)
     }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        textColor = OrielPalette.ink
+        insertionPointColor = OrielPalette.accent
+        selectedTextAttributes = [.backgroundColor: OrielPalette.textSelection, .foregroundColor: OrielPalette.ink]
+        needsDisplay = true
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard window != nil else { return }
@@ -691,6 +699,12 @@ private struct NotesSearch: NSViewRepresentable {
 }
 
 private final class NoteSearchField: NSTextField {
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        textColor = OrielPalette.ink
+        needsDisplay = true
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard window != nil else { return }

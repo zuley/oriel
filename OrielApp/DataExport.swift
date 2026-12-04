@@ -62,7 +62,8 @@ struct DataExport {
         defaults.dictionaryRepresentation().filter { key, _ in
             key.hasPrefix("window.defaults.") || key == "management.openAtLaunch" ||
             key.hasPrefix("novel.") || key == "watchlist.symbols.v1" ||
-            key == L10n.languageKey
+            key == L10n.languageKey || key == OrielPalette.appearanceKey ||
+            key == AppPreferences.stockColorSchemeKey
         }
     }
 

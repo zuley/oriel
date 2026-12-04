@@ -96,8 +96,7 @@ final class BrowserView: NSView, WKNavigationDelegate, WKUIDelegate, WKDownloadD
         super.init(frame: frame)
 
         wantsLayer = true
-        layer?.backgroundColor = OrielPalette.surface.cgColor
-        appearance = NSAppearance(named: .aqua)
+        refreshAppearance()
         for (control, action) in [(backButton, #selector(goBackPressed)), (forwardButton, #selector(goForwardPressed)),
                                   (reloadButton, #selector(reloadPressed)), (menuButton, #selector(showMenu))] {
             control.target = self
@@ -129,12 +128,11 @@ final class BrowserView: NSView, WKNavigationDelegate, WKUIDelegate, WKDownloadD
         secureIcon.isHidden = true
         addressPill.addSubview(secureIcon)
         divider.wantsLayer = true
-        divider.layer?.backgroundColor = ChromePalette.divider.cgColor
         addSubview(divider)
         progressBar.wantsLayer = true
-        progressBar.layer?.backgroundColor = OrielPalette.accent.cgColor
         progressBar.isHidden = true
         addSubview(progressBar)
+        refreshAppearance()
 
         scriptHandler.onChange = { [weak self] editing in self?.pageEditing = editing }
         webView.navigationDelegate = self
@@ -186,6 +184,23 @@ final class BrowserView: NSView, WKNavigationDelegate, WKUIDelegate, WKDownloadD
         }
         observations = [watch(\.title), watch(\.url), watch(\.canGoBack), watch(\.canGoForward),
                         watch(\.isLoading), watch(\.estimatedProgress)]
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearance()
+    }
+
+    private func refreshAppearance() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = OrielPalette.surface.cgColor
+            divider.layer?.backgroundColor = ChromePalette.divider.cgColor
+            progressBar.layer?.backgroundColor = OrielPalette.accent.cgColor
+        }
+        addressPill.refreshAppearance()
+        for control in [backButton, forwardButton, reloadButton, menuButton] {
+            control.refreshAppearance()
+        }
     }
 
     // MARK: Layout and state
@@ -740,7 +755,7 @@ private final class UserAgentField: NSTextField, NSTextFieldDelegate {
 /// The rounded surface behind the address; turns white with an outline while editing.
 @MainActor
 private final class AddressPill: NSView {
-    var isFocused = false { didSet { refresh() } }
+    var isFocused = false { didSet { refreshAppearance() } }
     var onFocusRequest: (() -> Void)?
     override var isFlipped: Bool { true }
 
@@ -749,7 +764,7 @@ private final class AddressPill: NSView {
         wantsLayer = true
         layer?.cornerRadius = 8
         layer?.cornerCurve = .continuous
-        refresh()
+        refreshAppearance()
     }
 
     required init?(coder: NSCoder) { nil }
@@ -758,12 +773,19 @@ private final class AddressPill: NSView {
         onFocusRequest?()
     }
 
-    private func refresh() {
-        layer?.backgroundColor = isFocused
-            ? OrielPalette.surface.cgColor
-            : OrielPalette.field.cgColor
-        layer?.borderWidth = isFocused ? 1.5 : 0
-        layer?.borderColor = OrielPalette.accent.cgColor
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearance()
+    }
+
+    func refreshAppearance() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = isFocused
+                ? OrielPalette.surface.cgColor
+                : OrielPalette.field.cgColor
+            layer?.borderWidth = isFocused ? 1.5 : 0
+            layer?.borderColor = OrielPalette.accent.cgColor
+        }
     }
 }
 
@@ -790,6 +812,7 @@ private final class AddressField: NSTextField {
 @MainActor
 private final class ToolbarButton: NSButton {
     private var tracking: NSTrackingArea?
+    private var isHovered = false
 
     override var isEnabled: Bool {
         didSet {
@@ -818,8 +841,20 @@ private final class ToolbarButton: NSButton {
     override func mouseEntered(with event: NSEvent) { if isEnabled { setHover(true) } }
     override func mouseExited(with event: NSEvent) { setHover(false) }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearance()
+    }
+
+    func refreshAppearance() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = isHovered ? ChromePalette.hover.cgColor : nil
+        }
+    }
+
     private func setHover(_ hovered: Bool) {
-        layer?.backgroundColor = hovered ? ChromePalette.hover.cgColor : nil
+        isHovered = hovered
+        refreshAppearance()
     }
 }
 

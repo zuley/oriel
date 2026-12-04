@@ -119,4 +119,23 @@ final class AppPreferencesTests: XCTestCase {
         settings.backgroundOpacity = 0.8
         XCTAssertNil(settings.currentPreset)
     }
+
+    func testAppearanceAndStockColorSchemePersistAndReset() throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let settings = AppPreferences(defaults: store)
+        XCTAssertEqual(settings.appearance, .system)
+        XCTAssertEqual(settings.stockColorScheme, .redUp)
+
+        settings.appearance = .dark
+        settings.stockColorScheme = .greenUp
+        let restored = AppPreferences(defaults: store)
+        XCTAssertEqual(restored.appearance, .dark)
+        XCTAssertEqual(restored.stockColorScheme, .greenUp)
+
+        restored.reset()
+        XCTAssertEqual(restored.appearance, .system)
+        XCTAssertEqual(restored.stockColorScheme, .redUp)
+    }
 }

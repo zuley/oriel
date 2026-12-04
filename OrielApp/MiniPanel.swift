@@ -103,13 +103,13 @@ final class MiniPanel: NSPanel, NSWindowDelegate {
         expandedMinimumHeight = contentMinSize.height
         isOpaque = false
         backgroundColor = .clear
-        appearance = NSAppearance(named: .aqua)
         animationBehavior = .none
         hasShadow = false
 
         chrome = MiniWindowChromeView(actions: .init(
             addTab: { [weak self] in self?.addTab() },
             selectTab: { [weak self] in self?.selectTab(number: $0) },
+            moveTab: { [weak self] number, index in self?.moveTab(number: number, to: index) },
             closeTab: { [weak self] in self?.closeTab(number: $0) },
             openPage: { [weak self] kind in self?.openPage(kind) },
             dropNovel: { [weak self] urls in
@@ -403,6 +403,8 @@ final class MiniPanel: NSPanel, NSWindowDelegate {
     func applyDefaults(_ preferences: AppPreferences) {
         guard !isDisposed else { return }
         cancelGeometryInteraction()
+        settingsPanel.performClose(nil)
+        revealingToolbar = false
         backgroundOpacity = preferences.backgroundOpacity
         contentOpacity = preferences.contentOpacity
         applyTransparency()

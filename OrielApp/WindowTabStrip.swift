@@ -11,20 +11,35 @@ final class WindowTabStrip: NSView {
     private let selectTab: (Int) -> Void
     private let closeTab: (Int) -> Void
     private let addTab: () -> Void
+    private let moveTab: (Int, Int) -> Void
     private let addButton = NSButton()
     private let overflow = NSButton()
     private var chips: [TabChip] = []
     private var selectedNumber = 0
     private var enabled = true
+    private var dragState: DragState?
+    private var pendingTabs: (tabs: [ChromeTab], selected: Int)?
     var onOverflow: ((NSView) -> Void)?
+
+    private struct DragState {
+        let chip: TabChip
+        let visibleIndices: [Int]
+        var order: [Int]
+        let originX: CGFloat
+        let spanMaxX: CGFloat
+        let initialSlot: Int
+        var currentSlot: Int
+        let widths: [CGFloat]
+    }
 
     override var isFlipped: Bool { true }
 
     init(select: @escaping (Int) -> Void, close: @escaping (Int) -> Void,
-         add: @escaping () -> Void) {
+         add: @escaping () -> Void, move: @escaping (Int, Int) -> Void = { _, _ in }) {
         selectTab = select
         closeTab = close
         addTab = add
+        moveTab = move
         super.init(frame: .zero)
         addButton.image = NSImage(systemSymbolName: "plus", accessibilityDescription: L("新建页签"))?
             .withSymbolConfiguration(.init(pointSize: 11, weight: .medium))
@@ -63,10 +78,30 @@ final class WindowTabStrip: NSView {
     }
 
     func setTabs(_ tabs: [ChromeTab], selected: Int) {
+        if dragState != nil, tabs.map(\.number) == chips.map(\.number) {
+            pendingTabs = (tabs, selected)
+            return
+        }
+        pendingTabs = nil
+        dragState = nil
         selectedNumber = selected
         for chip in chips { chip.removeFromSuperview() }
         chips = tabs.map { tab in
             let chip = TabChip(tab: tab, selected: tab.number == selected, select: selectTab, close: closeTab)
+            chip.canDrag = { [weak self] in
+                guard let self else { return false }
+                return self.enabled && self.chips.filter { !$0.isHidden }.count > 1
+            }
+            chip.onDragBegan = { [weak self, weak chip] in
+                guard let self, let chip else { return }
+                self.beginDrag(chip)
+            }
+            chip.onDragChanged = { [weak self] dx in
+                self?.updateDrag(deltaX: dx)
+            }
+            chip.onDragEnded = { [weak self] in
+                self?.endDrag()
+            }
             addSubview(chip, positioned: .below, relativeTo: overflow)
             return chip
         }
@@ -76,6 +111,10 @@ final class WindowTabStrip: NSView {
 
     func setEnabled(_ enabled: Bool) {
         self.enabled = enabled
+        if !enabled {
+            dragState = nil
+            pendingTabs = nil
+        }
         addButton.isEnabled = enabled
         overflow.isEnabled = enabled
         for chip in chips { chip.setEnabled(enabled) }
@@ -83,6 +122,7 @@ final class WindowTabStrip: NSView {
 
     override func layout() {
         super.layout()
+        guard dragState == nil else { return }
         guard let selected = chips.firstIndex(where: { $0.number == selectedNumber }) else {
             addButton.isHidden = true
             overflow.isHidden = true
@@ -128,6 +168,116 @@ final class WindowTabStrip: NSView {
 
     @objc private func addPressed() { addTab() }
     @objc private func overflowPressed() { onOverflow?(overflow) }
+
+    // MARK: Drag reorder
+
+    private func beginDrag(_ chip: TabChip) {
+        let visibleIndices = chips.indices.filter { !chips[$0].isHidden }
+        guard visibleIndices.count > 1,
+              let chipIndex = chips.firstIndex(where: { $0 === chip }),
+              let initialSlot = visibleIndices.firstIndex(of: chipIndex) else { return }
+        let widths = visibleIndices.map { chips[$0].frame.width }
+        let spanMaxX = visibleIndices.last.map { chips[$0].frame.maxX } ?? chip.frame.maxX
+        addSubview(chip, positioned: .below, relativeTo: overflow)
+        dragState = DragState(
+            chip: chip,
+            visibleIndices: visibleIndices,
+            order: Array(0..<visibleIndices.count),
+            originX: chip.frame.minX,
+            spanMaxX: spanMaxX,
+            initialSlot: initialSlot,
+            currentSlot: initialSlot,
+            widths: widths
+        )
+    }
+
+    private func slotCenter(_ targetSlot: Int, in state: DragState) -> CGFloat {
+        var x: CGFloat = 0
+        for slot in 0..<targetSlot {
+            x += state.widths[state.order[slot]] + Self.spacing
+        }
+        return x + state.widths[state.order[targetSlot]] / 2
+    }
+
+    private func updateDrag(deltaX: CGFloat) {
+        guard var state = dragState else { return }
+        let maxOriginX = max(0, state.spanMaxX - state.chip.frame.width)
+        let x = min(max(0, state.originX + deltaX), maxOriginX)
+        state.chip.frame.origin.x = x
+        let midX = x + state.chip.frame.width / 2
+
+        while state.currentSlot > 0 {
+            let leftNeighborSlot = state.currentSlot - 1
+            if midX <= slotCenter(leftNeighborSlot, in: state) {
+                state.order.swapAt(state.currentSlot, leftNeighborSlot)
+                state.currentSlot = leftNeighborSlot
+            } else {
+                break
+            }
+        }
+        while state.currentSlot + 1 < state.order.count {
+            let rightNeighborSlot = state.currentSlot + 1
+            if midX >= slotCenter(rightNeighborSlot, in: state) {
+                state.order.swapAt(state.currentSlot, rightNeighborSlot)
+                state.currentSlot = rightNeighborSlot
+            } else {
+                break
+            }
+        }
+
+        dragState = state
+        layoutReorderedNeighbors(state)
+    }
+
+    private func layoutReorderedNeighbors(_ state: DragState) {
+        let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        var x: CGFloat = 0
+        for (slot, itemIndex) in state.order.enumerated() {
+            let chip = chips[state.visibleIndices[itemIndex]]
+            let width = state.widths[itemIndex]
+            if slot != state.currentSlot {
+                let target = NSRect(x: x, y: 0, width: width, height: bounds.height)
+                if chip.frame != target {
+                    if animate {
+                        NSAnimationContext.runAnimationGroup { context in
+                            context.duration = 0.12
+                            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                            chip.animator().frame = target
+                        }
+                    } else {
+                        chip.frame = target
+                    }
+                }
+            }
+            x += width + Self.spacing
+        }
+    }
+
+    private func endDrag() {
+        guard let state = dragState else { return }
+        dragState = nil
+        let pending = pendingTabs
+        pendingTabs = nil
+        let targetModelIndex = state.visibleIndices[state.currentSlot]
+        let initialModelIndex = state.visibleIndices[state.initialSlot]
+        if let pending {
+            setTabs(pending.tabs, selected: pending.selected)
+        }
+        if targetModelIndex != initialModelIndex {
+            moveTab(state.chip.number, targetModelIndex)
+        } else if pending == nil {
+            needsLayout = true
+            layoutSubtreeIfNeeded()
+        }
+    }
+
+    func dragReorderForTesting(number: Int, deltaX: CGFloat) {
+        layoutSubtreeIfNeeded()
+        guard let chip = chips.first(where: { $0.number == number }) else { return }
+        beginDrag(chip)
+        updateDrag(deltaX: deltaX)
+        endDrag()
+    }
 }
 
 @MainActor
@@ -135,13 +285,17 @@ private final class TabChip: NSView {
     let number: Int
     private let tab: ChromeTab
     private let selected: Bool
-    private let titleButton = NSButton()
+    private let titleButton = TabTitleButton()
     private let closeButton = NSButton()
     private let selectTab: (Int) -> Void
     private let closeTab: (Int) -> Void
     private var enabled = true
     private var hovered = false { didSet { refresh() } }
     private var tracking: NSTrackingArea?
+    var canDrag: (() -> Bool)?
+    var onDragBegan: (() -> Void)?
+    var onDragChanged: ((CGFloat) -> Void)?
+    var onDragEnded: (() -> Void)?
     private static let closeWidth: CGFloat = 18
     private static let titleLeadingInset: CGFloat = 8
 
@@ -184,6 +338,11 @@ private final class TabChip: NSView {
         }
         titleButton.action = #selector(selectPressed)
         closeButton.action = #selector(closePressed)
+        titleButton.canDrag = { [weak self] in self?.canDrag?() ?? false }
+        titleButton.onDragBegan = { [weak self] in self?.onDragBegan?() }
+        titleButton.onDragChanged = { [weak self] dx in self?.onDragChanged?(dx) }
+        titleButton.onDragEnded = { [weak self] in self?.onDragEnded?() }
+        titleButton.onClick = { [weak self] in self?.selectPressed() }
     }
 
     required init?(coder: NSCoder) { nil }
@@ -203,8 +362,15 @@ private final class TabChip: NSView {
         let fill = selected
             ? (enabled ? OrielPalette.accent : ChromePalette.divider)
             : (hovered && enabled ? ChromePalette.hover : OrielPalette.field)
-        layer?.backgroundColor = fill.cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = fill.cgColor
+        }
         needsDisplay = true
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refresh()
     }
 
     override func updateTrackingAreas() {
@@ -221,6 +387,10 @@ private final class TabChip: NSView {
 
     override func mouseEntered(with event: NSEvent) { hovered = true }
     override func mouseExited(with event: NSEvent) { hovered = false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {
+        titleButton.mouseDown(with: event)
+    }
 
     override func layout() {
         super.layout()
@@ -231,6 +401,57 @@ private final class TabChip: NSView {
 
     @objc private func selectPressed() { selectTab(number) }
     @objc private func closePressed() { closeTab(number) }
+}
+
+@MainActor
+private final class TabTitleButton: NSButton {
+    var canDrag: (() -> Bool)?
+    var onDragBegan: (() -> Void)?
+    var onDragChanged: ((CGFloat) -> Void)?
+    var onDragEnded: (() -> Void)?
+    var onClick: (() -> Void)?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled, let window else { super.mouseDown(with: event); return }
+        guard canDrag?() == true else {
+            onClick?()
+            return
+        }
+        let startX = event.locationInWindow.x
+        var dragging = false
+        window.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: .infinity, mode: .eventTracking) { next, stop in
+            guard let next else {
+                stop.pointee = true
+                return
+            }
+            switch next.type {
+            case .leftMouseDragged:
+                let dx = next.locationInWindow.x - startX
+                if !dragging && abs(dx) >= 4 {
+                    dragging = true
+                    self.onDragBegan?()
+                }
+                if dragging {
+                    self.onDragChanged?(dx)
+                }
+            case .leftMouseUp:
+                if dragging {
+                    dragging = false
+                    self.onDragEnded?()
+                } else {
+                    self.onClick?()
+                }
+                stop.pointee = true
+            default:
+                break
+            }
+        }
+        if dragging {
+            onDragEnded?()
+        }
+    }
 }
 
 /// In short windows the toolbar title becomes this: the current tab, with a menu of all of them.

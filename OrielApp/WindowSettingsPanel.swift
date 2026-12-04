@@ -23,7 +23,6 @@ final class WindowSettingsPanel: NSPanel {
         backgroundColor = .clear
         hasShadow = true
         level = .statusBar
-        appearance = NSAppearance(named: .aqua)
     }
 
     override var canBecomeKey: Bool { true }
@@ -183,7 +182,6 @@ final class WindowSettingsController: NSViewController {
             controls = material
             view = material
         }
-        view.appearance = NSAppearance(named: .aqua)
         let rows: [(String, NSSlider, CGFloat)] = [
             (L("内容透明度"), contentSlider, 44),
             (L("背景透明度"), backgroundSlider, 12)

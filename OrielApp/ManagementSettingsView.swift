@@ -31,6 +31,24 @@ struct ManagementSettingsView: View {
                     }
                     Text(L("切换后立即生效，无需重启。"))
                         .font(.system(size: 11)).foregroundStyle(OrielPalette.mutedText)
+                    labeled(L("外观")) {
+                        Picker(L("外观"), selection: $settings.appearance) {
+                            ForEach(AppAppearance.allCases) { choice in
+                                Text(choice.displayName).tag(choice)
+                            }
+                        }
+                        .labelsHidden().frame(maxWidth: 200)
+                        .accessibilityLabel(L("外观"))
+                    }
+                    labeled(L("行情配色")) {
+                        Picker(L("行情配色"), selection: $settings.stockColorScheme) {
+                            ForEach(StockColorScheme.allCases) { scheme in
+                                Text(L(scheme.rawValue)).tag(scheme)
+                            }
+                        }
+                        .labelsHidden().frame(maxWidth: 200)
+                        .accessibilityLabel(L("行情配色"))
+                    }
                     Toggle(L("启动时打开主界面"), isOn: $settings.openAtLaunch)
                         .toggleStyle(.checkbox).tint(OrielPalette.tint)
                 }

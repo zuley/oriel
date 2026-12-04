@@ -177,6 +177,12 @@ private struct WorkspaceManagementView: View {
             }
         }
         .font(.system(size: 12))
+        .onReceive(NotificationCenter.default.publisher(for: .orielAppearanceDidChange)) { _ in
+            guard isPresented else { return }
+            DispatchQueue.main.async {
+                for window in model.windows { window.refreshThumbnail() }
+            }
+        }
         .onDisappear { model.clearWindowHover() }
     }
 }
@@ -307,7 +313,7 @@ private struct WindowThumbnail: View {
         .frame(width: width, height: thumbnailHeight)
         .clipShape(shape)
         .overlay {
-            shape.strokeBorder(Color.black.opacity(0.07), lineWidth: highlighted ? 0 : 0.5)
+            shape.strokeBorder(Color.primary.opacity(0.09), lineWidth: highlighted ? 0 : 0.5)
         }
         .overlay {
             shape.strokeBorder(OrielPalette.tint, lineWidth: 2).opacity(highlighted ? 1 : 0)

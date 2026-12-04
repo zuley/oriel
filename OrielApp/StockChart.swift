@@ -145,8 +145,14 @@ final class StockChartHover: ObservableObject {
 
 struct StockChartView: View {
     @ObservedObject private var l10n = Localization.shared
+    @ObservedObject private var preferences = AppPreferences.shared
     let symbol: StockSymbol
     @ObservedObject var chart: StockChartHover
+
+    private static let riseRed = Color(red: 0.88, green: 0.24, blue: 0.26)
+    private static let fallGreen = Color(red: 0.08, green: 0.62, blue: 0.34)
+    private var up: Color { preferences.stockColorScheme.isRedUp ? Self.riseRed : Self.fallGreen }
+    private var down: Color { preferences.stockColorScheme.isRedUp ? Self.fallGreen : Self.riseRed }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -216,7 +222,7 @@ struct StockChartView: View {
             let width = min(8, max(1, step * 0.68))
             for (i, bar) in candles.enumerated() {
                 let x = (CGFloat(i) + 0.5) * step
-                let color: Color = bar.close == bar.open ? .gray : (bar.close > bar.open ? .red : .green)
+                let color: Color = bar.close == bar.open ? .gray : (bar.close > bar.open ? up : down)
                 var wick = Path()
                 wick.move(to: .init(x: x, y: y(bar.high)))
                 wick.addLine(to: .init(x: x, y: y(bar.low)))
@@ -247,7 +253,7 @@ struct StockChartView: View {
                 let label = price.formatted(format)
                 var color = Color.secondary
                 if let reference, label != reference.formatted(format) {
-                    color = price > reference ? .red : .green
+                    color = price > reference ? up : down
                 }
                 return context.resolve(Text(label).font(.system(size: 9)).monospacedDigit().foregroundStyle(color))
             }

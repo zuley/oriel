@@ -14,6 +14,7 @@ final class MiniWindowChromeView: NSView {
     struct Actions {
         var addTab: () -> Void
         var selectTab: (Int) -> Void
+        var moveTab: (Int, Int) -> Void = { _, _ in }
         var closeTab: (Int) -> Void
         var openPage: (PageKind) -> Void = { _ in }
         var dropNovel: ([URL]) -> Bool = { _ in false }
@@ -66,6 +67,7 @@ final class MiniWindowChromeView: NSView {
     private var presentedTab: Int?
     private static let contentTransitionKey = "oriel.contentSwitch"
     private var layoutState = ChromeLayout.make(width: 280, height: 360, tabCount: 0)
+    private var currentBackgroundOpacity: CGFloat = 1
     private let hoverTip = ChromeTooltipView(frame: .zero)
     private let windowName = WindowNameLabel(labelWithString: "")
     private var hoverTimer: Timer?
@@ -76,7 +78,8 @@ final class MiniWindowChromeView: NSView {
     var contentTop: CGFloat { layoutState.contentTop }
 
     init(actions: Actions) {
-        tabStrip = WindowTabStrip(select: actions.selectTab, close: actions.closeTab, add: actions.addTab)
+        tabStrip = WindowTabStrip(select: actions.selectTab, close: actions.closeTab,
+                                  add: actions.addTab, move: actions.moveTab)
         dragAction = actions.drag
         closeTabAction = actions.closeTab
         addTabButton = ChromeButton(symbol: .add, label: L("新建页签")) { _ in actions.addTab() }
@@ -93,9 +96,8 @@ final class MiniWindowChromeView: NSView {
 
         home.onOpenPage = actions.openPage
         home.onDropNovel = actions.dropNovel
-        appearance = NSAppearance(named: .aqua)
         wantsLayer = true
-        layer?.backgroundColor = ChromePalette.background.cgColor
+        refreshBackgroundLayer()
         layer?.cornerRadius = 8
         layer?.masksToBounds = true
         autoresizingMask = [.width, .height]
@@ -330,16 +332,30 @@ final class MiniWindowChromeView: NSView {
         if self.content.alphaValue != content || surfaceHost.alphaValue != content {
             cancelContentTransition()
         }
+        currentBackgroundOpacity = background
         tabStrip.alphaValue = background
         tabSwitcher.alphaValue = revealToolbar ? 1 : background
         windowName.alphaValue = revealToolbar ? 1 : background
-        layer?.backgroundColor = ChromePalette.background.withAlphaComponent(background).cgColor
+        refreshBackgroundLayer()
         for button in toolbarButtons {
             button.restingOpacity = revealToolbar ? 1 : background
         }
         self.content.alphaValue = content
         surfaceHost.alphaValue = content
         home.setBackgroundOpacity(background)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshBackgroundLayer()
+        hoverTip.refreshAppearance()
+        for button in toolbarButtons { button.needsDisplay = true }
+    }
+
+    private func refreshBackgroundLayer() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = ChromePalette.background.withAlphaComponent(currentBackgroundOpacity).cgColor
+        }
     }
 
     func update(isLocked: Bool, automaticHiding: Bool, automaticFolding: Bool = false) {
@@ -712,20 +728,41 @@ private final class ChromeTooltipView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.backgroundColor = OrielPalette.ink.withAlphaComponent(0.96).cgColor
         layer?.cornerRadius = 5
         label.font = .systemFont(ofSize: 11)
-        label.textColor = .white
         label.alignment = .center
         label.maximumNumberOfLines = 1
         label.cell?.wraps = false
         label.cell?.usesSingleLineMode = true
         addSubview(label)
         setAccessibilityElement(false)
+        refreshAppearance()
     }
 
     required init?(coder: NSCoder) { nil }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearance()
+    }
+
+    func refreshAppearance() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            if isDark {
+                layer?.backgroundColor = OrielPalette.surface.withAlphaComponent(0.96).cgColor
+                layer?.borderWidth = 0.5
+                layer?.borderColor = OrielPalette.border.withAlphaComponent(0.45).cgColor
+                label.textColor = OrielPalette.ink
+            } else {
+                layer?.backgroundColor = OrielPalette.ink.withAlphaComponent(0.96).cgColor
+                layer?.borderWidth = 0
+                layer?.borderColor = nil
+                label.textColor = .white
+            }
+        }
+    }
 
     func configure(_ text: String) -> NSSize {
         label.stringValue = text

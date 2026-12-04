@@ -21,7 +21,6 @@ final class LockRecoveryPanel: NSPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
-        appearance = NSAppearance(named: .aqua)
         contentView = button
     }
 

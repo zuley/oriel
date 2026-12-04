@@ -12,6 +12,7 @@ final class MiniWindowSession: ObservableObject, Identifiable {
     @Published private(set) var needsTransparencyRecovery = false
     @Published private(set) var appearsOnAllSpaces = false
     private let group: WindowGroupController
+    private let preferences: AppPreferences
     private let onClose: (UUID) -> Void
     private let onStateChange: () -> Void
     private let onNameChange: () -> Void
@@ -36,6 +37,7 @@ final class MiniWindowSession: ObservableObject, Identifiable {
         self.number = number
         self.name = L("小窗")
         self.group = group
+        self.preferences = preferences
         self.onClose = onClose
         self.onStateChange = onStateChange
         self.onNameChange = onNameChange
@@ -171,6 +173,15 @@ final class MiniWindowSession: ObservableObject, Identifiable {
         synchronize()
     }
     func recover() { panel?.cancelGeometryInteraction(); group.send(.recover, to: id); synchronize() }
+    func resetToDefaults() {
+        recover()
+        setAppearsOnAllSpaces(false)
+        applyDefaults(preferences)
+        if needsTransparencyRecovery {
+            panel?.revealTransparencySettings()
+        }
+        panel?.orderFrontRegardless()
+    }
     func findWindow() { recover(); panel?.revealTransparencySettings() }
     func hide() { group.send(.hide, to: id); synchronize() }
 

@@ -466,4 +466,22 @@ final class WindowChromeLayoutTests: XCTestCase {
         XCTAssertEqual(add.frame.minX, restingAddX)
         XCTAssertEqual(switcher.frame.width, restingWidth)
     }
+
+    func testTabStripDragReordersTabs() throws {
+        var moved: [(Int, Int)] = []
+        let chrome = MiniWindowChromeView(actions: .init(
+            addTab: {}, selectTab: { _ in }, moveTab: { moved.append(($0, $1)) }, closeTab: { _ in },
+            windowSettings: { _ in }, toggleLock: {}, hide: {}, close: {}, drag: { _ in }))
+        chrome.frame = NSRect(x: 0, y: 0, width: 320, height: 360)
+        let tabs = [ChromeTab(number: 1, title: "便签", kind: .notes),
+                    ChromeTab(number: 2, title: "终端", kind: .terminal),
+                    ChromeTab(number: 3, title: "小说", kind: .novel)]
+        chrome.setTabs(tabs, selected: 1)
+        chrome.layoutSubtreeIfNeeded()
+        let strip = try XCTUnwrap(chrome.subviews.compactMap { $0 as? WindowTabStrip }.first)
+        strip.dragReorderForTesting(number: 1, deltaX: 140)
+        XCTAssertEqual(moved.count, 1)
+        XCTAssertEqual(moved.first?.0, 1)
+        XCTAssertEqual(moved.first?.1, 2)
+    }
 }

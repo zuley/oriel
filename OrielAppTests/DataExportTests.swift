@@ -71,9 +71,13 @@ final class DataExportTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set("book", forKey: "novel.place.v1.example")
+        defaults.set("dark", forKey: OrielPalette.appearanceKey)
+        defaults.set("绿涨红跌", forKey: AppPreferences.stockColorSchemeKey)
         defaults.set("private", forKey: "unrelated.setting")
         let preferences = DataExport.preferences(defaults)
         XCTAssertEqual(preferences["novel.place.v1.example"] as? String, "book")
+        XCTAssertEqual(preferences[OrielPalette.appearanceKey] as? String, "dark")
+        XCTAssertEqual(preferences[AppPreferences.stockColorSchemeKey] as? String, "绿涨红跌")
         XCTAssertNil(preferences["unrelated.setting"])
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
