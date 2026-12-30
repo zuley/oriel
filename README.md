@@ -38,11 +38,11 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -project Ori
 - 从菜单栏 **Oriel → 设置…** 调整界面语言、外观、行情配色和新小窗默认值。可选竖版、横版、正方形，或自定义尺寸与透明度。通过当前页签标题和隐藏标记辨认目标，选中后点击「应用到所选小窗」。
 - 在设置的「本地数据」中可以导出便签（含废纸篓和恢复副本）、书架、阅读位置、书签、自选股及应用设置。导出副本不含终端会话，暂不支持一键恢复。
 
-**浏览器**：在新页签首页点「浏览器」。地址栏可输入网址或搜索词（非网址按必应搜索）；左侧为后退、前进、刷新/停止，右侧「…」菜单提供收藏、收藏夹、User Agent 切换（iPhone 默认，适合窄窗；另有 iPad、Mac Safari、Mac Chrome 和自定义）、缩放、在默认浏览器打开、拷贝链接和清除浏览数据。快捷键：⌘L 聚焦地址栏，⌘R 刷新，⌘D 收藏，⌘+ / ⌘- / ⌘0 缩放，⌘[ / ⌘] 后退／前进。网页内弹出的新窗口在当前页打开，下载保存到「下载」文件夹。所有浏览器页签共享登录状态；收藏夹不随「导出数据」导出。[规格](docs/specs/015-browser.md)
+**浏览器**：在新页签首页点「浏览器」。地址栏可输入网址或搜索词（非网址按必应搜索）；左侧为后退、前进、刷新/停止，右侧「…」菜单提供收藏、收藏夹、User Agent 切换（iPhone 默认，适合窄窗；另有 iPad、Mac Safari、Mac Chrome 和自定义）、缩放、在默认浏览器打开、拷贝链接和清除浏览数据。快捷键：⌘L 聚焦地址栏，⌘R 刷新，⌘D 收藏，⌘+ / ⌘- / ⌘0 缩放，⌘[ / ⌘] 后退／前进。网页内弹出的新窗口在当前页打开，下载保存到「下载」文件夹。所有浏览器页签共享登录状态；收藏夹不随「导出数据」导出。
 
 小窗操作：
 
-1. 要再开一个独立小窗，选择菜单栏 **Oriel → 新建小窗**。详见[多窗规格](docs/specs/014-multiple-windows.md)。
+1. 要再开一个独立小窗，选择菜单栏 **Oriel → 新建小窗**。
 2. 新建默认显示内容展示首页。顶部设置仅包含 **背景透明度**、**内容透明度** 两个实时滑杆；向左调至完全透明，向右调至完全清晰。顶部按钮随背景透明度变化；内容透明度统一控制文字、插画、内容图标及装饰，设置浮层保持可见。
 3. 开启 **锁定穿透**，鼠标点击和滚动将交给下面的应用。
 4. **贴边收起**。拖动标题栏时，小窗碰到屏幕可用区域的边缘就停住，松手后才向该侧滑出。鼠标碰到小窗所在的那段屏幕边缘时滑回，移出小窗后再次收起。拖回屏幕内部可恢复之前的模式，点击已亮起的眼睛图标可让小窗原地保持展开。在屏幕内部手动开启 **边缘唤醒** 时，仍可触碰原窗口的任意边缘唤出。
@@ -71,7 +71,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -project Ori
 - **本地书架与续读**。已导入的书按最近阅读排序，可按书名或作者筛选。小窗记住章节和段落位置，**⌘F** 查找正文，**⌘D** 添加书签。阅读设置里可以调字号、切换简体。
 - **翻页**。滚动或按空格向后翻页，**⇧空格** 向前翻页。到章末后再次按空格进入下一章。**← / →** 切换章节，底部目录可以直达指定章节。极小尺寸时从省略号菜单操作。
 
-书籍与进度保存在本机。单份导入上限为 32 MiB，EPUB 按正文顺序提取文字。旧版本已下载到本机的书仍可从书架阅读，不再提供在线搜索或下载。[小说规格](docs/specs/010-novel-reader.md) · [历史实机验收与性能记录](docs/verification/010-novel-reader.md)
+书籍与进度保存在本机。单份导入上限为 32 MiB，EPUB 按正文顺序提取文字。旧版本已下载到本机的书仍可从书架阅读，不再提供在线搜索或下载。
 
 ### 便签
 
@@ -83,8 +83,6 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -project Ori
 - 最小窗口将操作收进侧边菜单，搜索列表在浮层中打开。便签沿用窗口透明度和穿透。
 
 数据在本机 `~/Library/Application Support/app.oriel.mac/Notes/`，单张上限 1 MiB。每张记录独立原子保存，并保留上一份成功版本；损坏原件保留在 `Recovery`。保存失败会保留正文并阻止正常关闭，可重试、复制或导出。强制终止和断电只保证最近成功保存的版本。
-
-[便签规格](docs/specs/012-notes.md) · [任务计划](docs/plans/012-notes-tasks.md) · [验收记录](docs/verification/012-notes.md)
 
 终端模块使用 [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm) 1.10.1。EPUB 读取使用 [ZIPFoundation](https://github.com/weichsel/ZIPFoundation) 0.9.20。首次构建需要联网解析 Swift Package 依赖。
 
@@ -100,10 +98,5 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -project Ori
 
 - `Packages/OrielCore`：公开窗口行为控制接口、状态快照与 XCTest。
 - `OrielApp`：菜单栏与 AppKit/WebKit 适配。自动唤醒不请求应用激活或 key window。
-- [规格与验收条目](docs/specs/001-single-window-behavior.md)
-- [参考图外观规格](docs/specs/002-reference-window-appearance.md)
-- [拖动与缩放规格](docs/specs/003-move-resize.md)
-- [T01–T10 任务计划](docs/plans/001-m0-tasks.md)
-- [当前验证结果与限制](docs/verification/m0-acceptance.md)
 
 自动化测试验证行为决策；真实鼠标穿透、焦点和全屏表现必须以实机记录为准。隐藏网页不等于暂停全部网页任务。M0 不含外部网页输入、持久化、多窗、表单输入或发布能力。
