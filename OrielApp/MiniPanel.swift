@@ -2,13 +2,14 @@ import AppKit
 import Combine
 import OrielCore
 import OrielReading
+import QuartzCore
 
 @MainActor
 final class MiniPanel: NSPanel, NSWindowDelegate, PageHost {
     struct Actions {
         let toggleLock: () -> Void, unlock: () -> Void, toggleAutomaticHiding: () -> Void
         var toggleAllSpaces: () -> Void = {}, recover: () -> Void = {}
-        let hide: () -> Void, close: () -> Void, frameChanged: (CGRect) -> Void, geometryInteractionChanged: (Bool) -> Void
+        let hide: () -> Void, close: () -> Void, frameChanged: (CGRect) -> Void, geometryInteractionChanged: (GeometryInteraction?) -> Void
         var toggleAutomaticFolding: () -> Void = {}, renameWindow: () -> Void = {}
         var noteIsOpenElsewhere: (UUID) -> Bool = { _ in false }, focusNoteElsewhere: (UUID) -> Bool = { _ in false }
         var transparencyRecoveryChanged: (Bool) -> Void = { _ in }
@@ -20,25 +21,32 @@ final class MiniPanel: NSPanel, NSWindowDelegate, PageHost {
     var selected: WindowTab { windowTabs.selected }
     var presented: TabPage?, noteChanges: AnyCancellable?, noteRefreshPending = false
     weak var hoveredResizeHandle: PanelResizeHandle?
+    private var titleDrag: (frame: NSRect, anchor: NSPoint, pointer: NSPoint)?
     private var resizeStart: (frame: NSRect, pointer: NSPoint)?, dragCompletionTimer: Timer?, lockRecoveryPanel: LockRecoveryPanel?
     private let settingsPanel = WindowSettingsPanel()
     private var settingsCloseTimer: Timer?, backgroundOpacity = 0.75, contentOpacity = 0.75
     private var emphasis: WindowGroupController.Emphasis = .normal, revealingToolbar = false
     private var trackingMenus = Set<ObjectIdentifier>(), applyingPresentationFrame = false, expandedMinimumHeight: CGFloat = 90
+    private static let slideKey = "oriel.screenEdgeSlide"
+    private var slideGeneration = 0
 
     var bodyFrame: NSRect {
         let body = convertToScreen(chrome.convert(chrome.bounds, to: nil))
         guard let state = currentState, state.isFolded else { return body }
         return NSRect(x: body.minX, y: state.foldingEdge == .bottom ? body.minY : body.maxY - state.frame.height, width: body.width, height: state.frame.height)
     }
-    var foldingVisibleFrame: NSRect? {
+    var dragPointer: CGPoint? { titleDrag?.pointer }
+    var presentationScreen: NSScreen? {
+        if let pointer = dragPointer, let display = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) {
+            return display
+        }
         let body = convertToScreen(chrome.convert(chrome.bounds, to: nil))
         let y = currentState?.isFolded == true ? body.midY : (currentState?.foldingEdge == .bottom ? body.minY + 14 : body.maxY - 14)
-        return (NSScreen.screens.first { $0.frame.contains(NSPoint(x: body.midX, y: y)) } ?? screen ?? NSScreen.main)?.visibleFrame.insetBy(dx: 4, dy: 4)
+        return NSScreen.screens.first { $0.frame.contains(NSPoint(x: body.midX, y: y)) } ?? screen ?? NSScreen.main
     }
     var hasEditingFocus: Bool { isKeyWindow && firstResponder.flatMap { selected.current?.hasEditingFocus($0) } == true }
     var keepsWindowVisible: Bool { attachedSheet != nil || settingsPanel.isVisible || selected.current?.keepsWindowVisible == true || !trackingMenus.isEmpty }
-    var canManageTabs: Bool { !isDisposed && isVisible && currentState?.isLocked == false }
+    var canManageTabs: Bool { !isDisposed && isVisible && currentState?.isVisible == true && currentState?.isLocked == false }
     var hostWindow: NSPanel { self }
     var isGeometryInteracting: Bool { geometryInteraction != nil }
 
@@ -56,8 +64,9 @@ final class MiniPanel: NSPanel, NSWindowDelegate, PageHost {
             renameWindow: actions.renameWindow, windowSettings: { [weak self] in self?.showSettings(from: $0) },
             settingsHover: { [weak self] in self?.settingsHoverChanged($0) }, toggleFolding: actions.toggleAutomaticFolding,
             toggleAutomaticHiding: actions.toggleAutomaticHiding, toggleAllSpaces: actions.toggleAllSpaces,
-            toggleLock: actions.toggleLock, hide: actions.hide, close: actions.close, drag: { [weak self] in self?.beginDrag(with: $0) }))
+            toggleLock: actions.toggleLock, hide: actions.hide, close: actions.close, drag: { [weak self] in self?.handleTitleDrag($0) }))
         let shadow = PanelShadowView(frame: NSRect(origin: .zero, size: frame.size))
+        shadow.wantsLayer = true
         contentView = shadow; chrome.frame = shadow.bodyRect; shadow.chrome = chrome; shadow.addSubview(chrome); shadow.installResizeHandles()
         applyTransparency(); refreshTabs(); showHome(); delegate = self
         NotificationCenter.default.addObserver(self, selector: #selector(menuBegan(_:)), name: NSMenu.didBeginTrackingNotification, object: nil)
@@ -83,18 +92,60 @@ final class MiniPanel: NSPanel, NSWindowDelegate, PageHost {
 
     func apply(_ state: WindowSnapshot) {
         guard !isDisposed else { return }
+        let previous = currentState
         currentState = state; presented?.windowVisibilityChanged(state.isVisible); if !state.isVisible { chrome?.dismissTooltip() }
         if state.isLocked || !state.isVisible {
             pages.library.flushPlaces(); if let sheet = attachedSheet { endSheet(sheet, returnCode: .cancel) }
             hoveredResizeHandle?.releaseCursor(); presented?.windowWillConceal(); if hasEditingFocus { makeFirstResponder(nil) }
             settingsPanel.performClose(nil); cancelGeometryInteraction()
         }
-        if state.isLocked && isKeyWindow { resignKey() }
-        ignoresMouseEvents = state.isLocked; alphaValue = state.opacity * (emphasis == .dimmed ? 0.22 : 1)
-        if !state.isVisible && isVisible { orderOut(nil) }
+        if (state.isLocked || !state.isVisible) && isKeyWindow { resignKey() }
+        ignoresMouseEvents = state.isLocked || !state.isVisible; alphaValue = state.opacity * (emphasis == .dimmed ? 0.22 : 1)
         applyPresentationFrame(state); updateToolbar()
-        if state.isVisible && !isVisible { orderFrontRegardless() }
+        updateVisibility(state, from: previous)
         synchronizeLockRecovery()
+    }
+
+    // Slide inside the panel's bounds. Moving the NSWindow offscreen would spill onto
+    // an adjacent display and feed intermediate frames back into the drag controller.
+    private func updateVisibility(_ state: WindowSnapshot, from previous: WindowSnapshot?) {
+        let layer = contentView?.layer
+        let sliding = layer?.animation(forKey: Self.slideKey) != nil
+        guard sliding || previous?.isVisible != state.isVisible || isVisible != state.isVisible else { return }
+        let interrupted = sliding ? layer?.presentation()?.transform : nil
+        slideGeneration += 1
+        layer?.removeAnimation(forKey: Self.slideKey)
+        if let layer, let previous, let edge = state.dockedEdge, previous.isVisible != state.isVisible,
+           !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let offset: CGPoint = switch edge {
+            case .left: CGPoint(x: -frame.width, y: 0)
+            case .right: CGPoint(x: frame.width, y: 0)
+            case .top: CGPoint(x: 0, y: frame.height)
+            case .bottom: CGPoint(x: 0, y: -frame.height)
+            }
+            let concealed = CATransform3DMakeTranslation(offset.x, offset.y, 0)
+            let start = CATransform3DMakeTranslation(previous.frame.minX - state.frame.minX, previous.frame.minY - state.frame.minY, 0)
+            let slide = CABasicAnimation(keyPath: "transform")
+            slide.fromValue = interrupted ?? (state.isVisible ? concealed : start)
+            slide.toValue = state.isVisible ? CATransform3DIdentity : concealed
+            slide.duration = 0.18; slide.timingFunction = CAMediaTimingFunction(name: state.isVisible ? .easeOut : .easeIn)
+            slide.fillMode = .forwards; slide.isRemovedOnCompletion = false
+            let generation = slideGeneration
+            CATransaction.begin()
+            CATransaction.setCompletionBlock { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, !self.isDisposed, self.slideGeneration == generation else { return }
+                    if !state.isVisible { self.orderOut(nil) }
+                    self.contentView?.layer?.removeAnimation(forKey: Self.slideKey)
+                    self.synchronizeLockRecovery()
+                }
+            }
+            layer.add(slide, forKey: Self.slideKey)
+            CATransaction.commit()
+        } else if !state.isVisible && isVisible {
+            orderOut(nil)
+        }
+        if state.isVisible && !isVisible { orderFrontRegardless() }
     }
 
     private func applyPresentationFrame(_ state: WindowSnapshot) {
@@ -105,8 +156,32 @@ final class MiniPanel: NSPanel, NSWindowDelegate, PageHost {
         if !state.isFolded { chrome.setFolded(false) }
     }
 
+    // Only the constrained position from the controller should reach AppKit during
+    // title drags and docking. Reject external moves as well as resize requests.
+    private var protectsFrameFromTiling: Bool { geometryInteraction == .dragging || currentState?.dockedEdge != nil }
+
+    private func acceptsFrame(_ proposed: NSRect) -> Bool {
+        guard !applyingPresentationFrame, geometryInteraction != .resizing, protectsFrameFromTiling, let state = currentState else { return true }
+        return proposed == state.presentationFrame.insetBy(dx: -4, dy: -4)
+    }
+
+    override func setFrame(_ frameRect: NSRect, display flag: Bool) {
+        guard acceptsFrame(frameRect) else { return }
+        super.setFrame(frameRect, display: flag)
+    }
+
+    // NSWindow still checks these two AX attributes separately, before setAccessibilityFrame.
+    // Otherwise the position half of a tile can move the drag to a different screen edge.
+    @available(macOS, deprecated: 10.10)
+    override func accessibilityIsAttributeSettable(_ attribute: NSAccessibility.Attribute) -> Bool {
+        if (attribute == .position || attribute == .size), Thread.isMainThread,
+           MainActor.assumeIsolated({ protectsFrameFromTiling }) { return false }
+        return super.accessibilityIsAttributeSettable(attribute)
+    }
+
     func dispose() {
         guard !isDisposed else { return }; isDisposed = true; cancelSettingsClose(); noteChanges = nil
+        contentView?.layer?.removeAnimation(forKey: Self.slideKey)
         if let sheet = attachedSheet { endSheet(sheet, returnCode: .cancel) }
         NotificationCenter.default.removeObserver(self, name: NSMenu.didBeginTrackingNotification, object: nil)
         NotificationCenter.default.removeObserver(self, name: NSMenu.didEndTrackingNotification, object: nil)
@@ -116,14 +191,31 @@ final class MiniPanel: NSPanel, NSWindowDelegate, PageHost {
         windowTabs.dispose(); contentView = nil; chrome = nil; orderOut(nil); close()
     }
 
-    func beginDrag(with event: NSEvent) {
-        guard !isDisposed, !ignoresMouseEvents, isVisible, event.type == .leftMouseDown, geometryInteraction == nil else { return }
-        beginGeometryInteraction(.dragging); guard !isDisposed, geometryInteraction == .dragging else { return }
-        dragCompletionTimer = Timer.common(interval: 0.03, repeats: true) { [weak self] in
-            guard let self, geometryInteraction == .dragging else { return }
-            if NSEvent.pressedMouseButtons & 1 == 0 || ignoresMouseEvents || !isVisible { finishGeometryInteraction() }
+    private func handleTitleDrag(_ event: NSEvent) {
+        guard !isDisposed, !ignoresMouseEvents, isVisible else { return }
+        let pointer = convertPoint(toScreen: event.locationInWindow)
+        switch event.type {
+        case .leftMouseDown:
+            guard geometryInteraction == nil else { return }
+            beginGeometryInteraction(.dragging)
+            guard !isDisposed, geometryInteraction == .dragging else { return }
+            titleDrag = (bodyFrame, pointer, pointer)
+            // Fall back to button state if a system interaction consumes mouseUp.
+            guard NSEvent.pressedMouseButtons & 1 != 0 else { return }
+            dragCompletionTimer = Timer.common(interval: 0.1, repeats: true) { [weak self] in
+                guard let self, geometryInteraction == .dragging else { return }
+                if NSEvent.pressedMouseButtons & 1 == 0 || ignoresMouseEvents || !isVisible { finishGeometryInteraction() }
+            }
+        case .leftMouseDragged, .leftMouseUp:
+            guard let drag = titleDrag else { return }
+            titleDrag?.pointer = pointer
+            if event.type == .leftMouseDragged || drag.pointer != drag.anchor {
+                // Let the controller constrain the proposed frame before AppKit draws it.
+                actions.frameChanged(drag.frame.offsetBy(dx: pointer.x - drag.anchor.x, dy: pointer.y - drag.anchor.y))
+            }
+            if event.type == .leftMouseUp { finishGeometryInteraction() }
+        default: break
         }
-        performDrag(with: event)
     }
 
     func startEdgeResize(_ event: NSEvent) {
@@ -142,23 +234,32 @@ final class MiniPanel: NSPanel, NSWindowDelegate, PageHost {
     }
 
     func endEdgeResize() { if resizeStart != nil { finishGeometryInteraction() } }
-    private func geometryDidChange() { guard !isDisposed else { return }; positionLockRecovery(); if !applyingPresentationFrame { actions.frameChanged(bodyFrame) } }
+    private func geometryDidChange() {
+        guard !isDisposed else { return }
+        // Native move/resize notifications can also arrive without calling setFrame(_:display:).
+        if !acceptsFrame(frame), let state = currentState { applyPresentationFrame(state); return }
+        positionLockRecovery()
+        if !applyingPresentationFrame { actions.frameChanged(bodyFrame) }
+    }
     func windowDidMove(_ notification: Notification) { geometryDidChange() }
     func windowDidResize(_ notification: Notification) { geometryDidChange() }
     func windowWillStartLiveResize(_ notification: Notification) { if !isDisposed, !ignoresMouseEvents, isVisible { beginGeometryInteraction(.resizing) } }
     func windowDidEndLiveResize(_ notification: Notification) { if !isDisposed, geometryInteraction == .resizing { finishGeometryInteraction() } }
 
     private func beginGeometryInteraction(_ interaction: GeometryInteraction) {
-        guard geometryInteraction == nil else { return }; presented?.dismissPopovers(); geometryInteraction = interaction; actions.geometryInteractionChanged(true)
+        guard geometryInteraction == nil else { return }; presented?.dismissPopovers(); geometryInteraction = interaction; actions.geometryInteractionChanged(interaction)
     }
     private func finishGeometryInteraction(reportFinalFrame: Bool = true, notify: Bool = true) {
-        resizeStart = nil; dragCompletionTimer?.invalidate(); dragCompletionTimer = nil; guard geometryInteraction != nil else { return }; geometryInteraction = nil
-        if reportFinalFrame && !isDisposed { actions.frameChanged(bodyFrame) }; if notify { actions.geometryInteractionChanged(false) }
+        resizeStart = nil; dragCompletionTimer?.invalidate(); dragCompletionTimer = nil; guard geometryInteraction != nil else { return }
+        defer { titleDrag = nil }
+        if reportFinalFrame { geometryDidChange() }
+        geometryInteraction = nil; if notify { actions.geometryInteractionChanged(nil) }
     }
     func updateToolbar() { chrome?.update(isLocked: currentState?.isLocked ?? false, automaticHiding: currentState?.automaticHiding ?? false, automaticFolding: currentState?.automaticFolding ?? false) }
 
     private func synchronizeLockRecovery() {
-        guard currentState?.isLocked == true, currentState?.isVisible == true, isVisible else { hideLockRecovery(); return }
+        guard currentState?.isLocked == true, currentState?.isVisible == true, isVisible,
+              contentView?.layer?.animation(forKey: Self.slideKey) == nil else { hideLockRecovery(); return }
         if lockRecoveryPanel == nil { lockRecoveryPanel = LockRecoveryPanel { [weak self] in guard let self, !isDisposed, currentState?.isLocked == true, currentState?.isVisible == true else { return }; actions.unlock() } }
         guard let recovery = lockRecoveryPanel else { return }
         recovery.collectionBehavior = collectionBehavior; positionLockRecovery(); recovery.alphaValue = alphaValue; recovery.button.restingOpacity = backgroundOpacity

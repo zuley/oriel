@@ -18,12 +18,13 @@ final class MiniWindowSession: ObservableObject, Identifiable {
     private nonisolated(unsafe) var languageObserver: NSObjectProtocol?
 
     init(number: Int, frame: CGRect, group: WindowGroupController, library: NovelLibrary, watchlist: StockWatchlist,
-         preferences: AppPreferences, noteIsOpenElsewhere: @escaping (UUID, UUID) -> Bool, focusNoteElsewhere: @escaping (UUID, UUID) -> Bool,
+         preferences: AppPreferences, notes: NotesWorkspace = .shared,
+         noteIsOpenElsewhere: @escaping (UUID, UUID) -> Bool, focusNoteElsewhere: @escaping (UUID, UUID) -> Bool,
          onStateChange: @escaping () -> Void, onNameChange: @escaping () -> Void, onClose: @escaping (UUID) -> Void) {
         self.number = number; name = L("小窗"); self.group = group; self.preferences = preferences
         self.onClose = onClose; self.onStateChange = onStateChange; self.onNameChange = onNameChange
         let id = group.create(frame: frame); self.id = id
-        panel = MiniPanel(frame: frame, library: library, watchlist: watchlist, preferences: preferences, actions: .init(
+        panel = MiniPanel(frame: frame, library: library, watchlist: watchlist, preferences: preferences, notes: notes, actions: .init(
             toggleLock: { [weak self] in guard let self else { return }; setLocked(!(snapshot?.isLocked ?? false)) },
             unlock: { [weak self] in self?.setLocked(false) },
             toggleAutomaticHiding: { [weak self] in guard let self else { return }; setAutomaticHiding(!(snapshot?.automaticHiding ?? false)) },
@@ -50,7 +51,7 @@ final class MiniWindowSession: ObservableObject, Identifiable {
 
     private func requestRename() {
         guard let panel, snapshot?.isVisible == true, snapshot?.isLocked == false, panel.attachedSheet == nil else { return }
-        panel.cancelGeometryInteraction(); geometryInteractionChanged(false, for: id); group.send(.pointer(NSEvent.mouseLocation, editing: true), to: id); synchronize()
+        panel.cancelGeometryInteraction(); geometryInteractionChanged(nil, for: id); group.send(.pointer(NSEvent.mouseLocation, editing: true), to: id); synchronize()
         let field = ValidatedField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
         field.stringValue = name; field.setAccessibilityLabel(L("窗口名称")); field.delegate = field; field.validate = { Self.validatedName($0) != nil }
         let alert = NSAlert.make(L("重命名小窗"), L("最多 32 个字"), buttons: [L("保存"), L("取消")], accessory: field)
@@ -66,12 +67,23 @@ final class MiniWindowSession: ObservableObject, Identifiable {
     func revealNote(_ id: UUID) { if containsNote(id) { recover(); panel?.revealNote(id) } }
     func revealUnsavedNote() { recover(); panel?.revealUnsavedNote() }
     var busyTerminalTitles: [String] { panel?.busyTerminalTitles ?? [] }
-    private func windowFrameChanged(_ frame: CGRect, for id: UUID) { guard panel != nil, group.snapshot(for: id) != nil else { return }; updateFoldingScreen(); group.send(.frame(frame), to: id); synchronize() }
-    private func geometryInteractionChanged(_ active: Bool, for id: UUID) { guard panel != nil, group.snapshot(for: id) != nil else { return }; group.send(active ? .beginGeometry : .endGeometry(pointer: NSEvent.mouseLocation), to: id); synchronize() }
+    private func windowFrameChanged(_ frame: CGRect, for id: UUID) { guard panel != nil, group.snapshot(for: id) != nil else { return }; updateScreen(); group.send(.frame(frame), to: id); synchronize() }
+    private func geometryInteractionChanged(_ interaction: MiniPanel.GeometryInteraction?, for id: UUID) {
+        guard let panel, group.snapshot(for: id) != nil else { return }
+        switch interaction {
+        case .dragging: group.send(.beginDrag, to: id)
+        case .resizing: group.send(.beginGeometry, to: id)
+        case nil:
+            // A deliberate drop can end ordinary input focus, but never interrupt IME composition.
+            let composing = (panel.firstResponder as? NSTextInputClient)?.hasMarkedText() == true
+            group.send(.endGeometry(pointer: panel.dragPointer ?? NSEvent.mouseLocation, editing: composing || panel.keepsWindowVisible), to: id)
+        }
+        synchronize()
+    }
     func setLocked(_ locked: Bool) { group.send(.setLocked(locked), to: id); synchronize() }
     func setAppearsOnAllSpaces(_ enabled: Bool) { guard let panel, appearsOnAllSpaces != enabled else { return }; panel.setAppearsOnAllSpaces(enabled); appearsOnAllSpaces = enabled }
     func setAutomaticHiding(_ enabled: Bool) { group.send(.automaticHiding(enabled, pointer: NSEvent.mouseLocation), to: id); synchronize() }
-    func setAutomaticFolding(_ enabled: Bool) { if enabled { panel?.prepareForFolding() }; updateFoldingScreen(); group.send(.automaticFolding(enabled, pointer: NSEvent.mouseLocation), to: id); synchronize() }
+    func setAutomaticFolding(_ enabled: Bool) { if enabled { panel?.prepareForFolding() }; updateScreen(); group.send(.automaticFolding(enabled, pointer: NSEvent.mouseLocation), to: id); synchronize() }
     func recover() { panel?.cancelGeometryInteraction(); group.send(.recover, to: id); synchronize() }
     func findWindow() { recover(); panel?.revealTransparencySettings() }
     func hide() { group.send(.hide, to: id); synchronize() }
@@ -111,21 +123,32 @@ final class MiniWindowSession: ObservableObject, Identifiable {
         guard let current, current.automaticHiding || current.automaticFolding else { stopSampling(); return }
         guard sampledWindowID != current.id else { return }; stopSampling(); let id = current.id; sampledWindowID = id
         let motion: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
-        globalMotionMonitor = NSEvent.addGlobalMonitorForEvents(matching: motion) { [weak self] _ in self?.scheduleMotionSample(for: id) }
-        localMotionMonitor = NSEvent.addLocalMonitorForEvents(matching: motion) { [weak self] e in self?.scheduleMotionSample(for: id); return e }
+        globalMotionMonitor = NSEvent.addGlobalMonitorForEvents(matching: motion) { [weak self] e in self?.scheduleMotionSample(for: id, event: e) }
+        localMotionMonitor = NSEvent.addLocalMonitorForEvents(matching: motion) { [weak self] e in self?.scheduleMotionSample(for: id, event: e); return e }
         let interval = globalMotionMonitor != nil && localMotionMonitor != nil ? 0.25 : 0.03
         let timer = Timer.common(interval: interval, repeats: true) { [weak self] in self?.samplePointer(for: id) }
         timer.tolerance = interval * 0.1; sampler = timer; scheduleMotionSample(for: id)
     }
-    private func scheduleMotionSample(for id: UUID) {
-        guard sampledWindowID == id, pendingMotionSample == nil else { return }
+    private func scheduleMotionSample(for id: UUID, event: NSEvent? = nil) {
+        guard sampledWindowID == id else { return }
+        // A quick touch and return can fall entirely between two coalesced samples.
+        if let event, snapshot?.dockedEdge != nil, snapshot?.isVisible == false {
+            let point = event.window?.convertPoint(toScreen: event.locationInWindow) ?? event.locationInWindow
+            group.send(.pointer(point, editing: false), to: id)
+            if group.snapshot(for: id)?.isVisible == true { synchronize() }
+            return
+        }
+        guard pendingMotionSample == nil else { return }
         pendingMotionSample = Timer.common(interval: 0.025) { [weak self] in guard let self, sampledWindowID == id else { return }; pendingMotionSample = nil; samplePointer(for: id) }
     }
     private func samplePointer(for id: UUID) {
         guard sampledWindowID == id, let panel else { return }
-        updateFoldingScreen(); group.send(.pointer(NSEvent.mouseLocation, editing: panel.hasEditingFocus || panel.keepsWindowVisible), to: id); synchronize()
+        updateScreen(); group.send(.pointer(NSEvent.mouseLocation, editing: panel.hasEditingFocus || panel.keepsWindowVisible), to: id); synchronize()
     }
-    private func updateFoldingScreen() { if let b = panel?.foldingVisibleFrame { group.send(.visibleFrame(b), to: id) } }
+    private func updateScreen() {
+        guard let screen = panel?.presentationScreen else { return }
+        group.send(.visibleFrame(screen.visibleFrame.insetBy(dx: 4, dy: 4), screenFrame: screen.frame), to: id)
+    }
     private func stopSampling() {
         if let localMotionMonitor { NSEvent.removeMonitor(localMotionMonitor) }; if let globalMotionMonitor { NSEvent.removeMonitor(globalMotionMonitor) }
         localMotionMonitor = nil; globalMotionMonitor = nil; pendingMotionSample?.invalidate(); pendingMotionSample = nil; sampler?.invalidate(); sampler = nil; sampledWindowID = nil

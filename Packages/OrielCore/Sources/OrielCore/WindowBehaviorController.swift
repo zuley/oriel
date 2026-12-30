@@ -6,8 +6,14 @@ public struct WindowSnapshot: Equatable, Sendable {
     public let id: UUID
     public internal(set) var frame: CGRect
     public let opacity: Double
-    public internal(set) var isVisible, isLocked, automaticHiding: Bool
-    public internal(set) var automaticFolding = false, isFolded = false
+    public internal(set) var isVisible, isLocked: Bool
+    public internal(set) var isFolded = false
+    public internal(set) var dockedEdge: ScreenEdge?
+    // Docking temporarily takes precedence over the user's toolbar selection.
+    enum Behavior: Sendable { case normal, hide, fold }
+    var behavior: Behavior = .normal
+    public var automaticHiding: Bool { dockedEdge != nil || behavior == .hide }
+    public var automaticFolding: Bool { dockedEdge == nil && behavior == .fold }
     public internal(set) var foldingEdge: FoldingEdge = .top
     public var foldedFrame: CGRect { let h = min(28, frame.height); return CGRect(x: frame.minX, y: foldingEdge == .top ? frame.maxY - h : frame.minY, width: frame.width, height: h) }
     public var presentationFrame: CGRect { isFolded ? foldedFrame : frame }
@@ -21,59 +27,115 @@ private extension CGRect {
 @MainActor
 public final class WindowBehaviorController {
     public private(set) var snapshot: WindowSnapshot?
-    private var previousPointer: CGPoint?, geometryWindowID: UUID?, visibleFrame: CGRect?
+    private var previousPointer: CGPoint?, visibleFrame: CGRect?, screenFrame: CGRect?
+    private struct GeometryChange {
+        let id: UUID
+        let dragOrigin: CGPoint?
+        var dragTarget: CGRect?
+    }
+    private var geometry: GeometryChange?
     public init() {}
-    private func resetInteraction() { geometryWindowID = nil; previousPointer = nil }
+    private func resetInteraction() { geometry = nil; previousPointer = nil }
 
-    public func updateVisibleFrame(_ frame: CGRect) { guard frame.isValid else { return }; if visibleFrame != frame { previousPointer = nil }; visibleFrame = frame }
+    public func updateVisibleFrame(_ frame: CGRect, screenFrame: CGRect? = nil) {
+        let screen = screenFrame ?? frame
+        guard frame.isValid, screen.isValid, visibleFrame != frame || self.screenFrame != screen else { return }
+        let displayChanged = self.screenFrame != screen
+        previousPointer = nil; visibleFrame = frame; self.screenFrame = screen
+        if geometry == nil { fitDockedWindow(constrainSize: displayChanged) }
+    }
 
     @discardableResult
     public func create(frame: CGRect, opacity: Double = 1) -> UUID {
         if let snapshot { return snapshot.id }
         resetInteraction(); let id = UUID()
-        snapshot = WindowSnapshot(id: id, frame: frame, opacity: opacity, isVisible: true, isLocked: false, automaticHiding: false); return id
+        snapshot = WindowSnapshot(id: id, frame: frame, opacity: opacity, isVisible: true, isLocked: false); return id
     }
 
     public func setLocked(_ locked: Bool) {
-        if locked && geometryWindowID != nil { resetInteraction() }
+        if locked && geometry != nil { resetInteraction(); fitDockedWindow() }
         snapshot?.isLocked = locked; if snapshot?.automaticFolding == true { previousPointer = nil }
         fitFoldingWindow(); if locked { snapshot?.isFolded = false }
     }
 
     public func updateFrame(_ frame: CGRect, for id: UUID) {
         guard let state = snapshot, state.id == id, state.frame != frame, frame.isValid else { return }
-        previousPointer = nil; snapshot?.frame = frame; if geometryWindowID == nil { fitFoldingWindow() }
+        var target = frame
+        if geometry?.dragOrigin != nil {
+            // Ignore tiling requests. Retain the original direction at a clamped corner.
+            guard frame.size == state.frame.size else { return }
+            geometry?.dragTarget = frame
+            if let area = visibleFrame { target = ScreenEdge.constrained(frame, to: area) }
+        }
+        previousPointer = nil; snapshot?.frame = target
+        if geometry == nil { fitDockedWindow(); fitFoldingWindow() }
     }
 
-    public func beginGeometryChange(for id: UUID) {
-        guard let state = snapshot, state.id == id, state.isVisible, !state.isLocked else { return }
-        geometryWindowID = id; previousPointer = nil; snapshot?.isFolded = false
+    public func beginGeometryChange(for id: UUID, dragging: Bool = false) {
+        guard let state = snapshot, state.id == id, state.isVisible, !state.isLocked, geometry == nil else { return }
+        geometry = GeometryChange(id: id, dragOrigin: dragging ? state.frame.origin : nil)
+        previousPointer = nil; snapshot?.isFolded = false
     }
 
-    public func endGeometryChange(pointer: CGPoint, for id: UUID) {
-        guard let state = snapshot, state.id == id, geometryWindowID == id else { return }
+    public func endGeometryChange(pointer: CGPoint, for id: UUID, editing: Bool = false) {
+        guard let state = snapshot, state.id == id, let gesture = geometry, gesture.id == id else { return }
         resetInteraction()
+        if let area = visibleFrame, let target = gesture.dragTarget, target.origin != gesture.dragOrigin {
+            snapshot?.dockedEdge = ScreenEdge.nearest(to: target, in: area)
+            if snapshot?.dockedEdge != nil {
+                fitDockedWindow()
+                // Dropping with the pointer already against the edge is not a new touch.
+                previousPointer = pointer
+                snapshot?.isVisible = editing
+                return
+            }
+        } else if let area = visibleFrame, let edge = state.dockedEdge {
+            // Resizing can detach an edge, but must not dock or conceal a window.
+            if edge.gap(from: state.frame, to: area) <= ScreenEdge.snapDistance {
+                fitDockedWindow()
+                return
+            }
+            snapshot?.dockedEdge = nil
+        }
+        guard let state = snapshot else { return }
         if state.automaticHiding { snapshot?.isVisible = state.frame.insetBy(dx: -12, dy: -12).containsInclusive(pointer) }
-        else if state.automaticFolding { samplePointer(pointer, for: id) }
+        else if state.automaticFolding { samplePointer(pointer, for: id, editing: editing) }
     }
 
     public func setAutomaticHiding(_ enabled: Bool, pointer: CGPoint) {
         if enabled { fitFoldingWindow() }; guard let state = snapshot else { return }
-        previousPointer = nil; snapshot?.automaticHiding = enabled
-        if enabled { snapshot?.automaticFolding = false; snapshot?.isFolded = false; snapshot?.foldingEdge = .top }
+        previousPointer = nil; snapshot?.dockedEdge = nil
+        if enabled || state.automaticHiding { snapshot?.behavior = enabled ? .hide : .normal }
+        if enabled { snapshot?.isFolded = false; snapshot?.foldingEdge = .top }
         snapshot?.isVisible = !enabled || state.frame.insetBy(dx: -12, dy: -12).containsInclusive(pointer)
     }
 
     public func setAutomaticFolding(_ enabled: Bool, pointer: CGPoint) {
         if !enabled { fitFoldingWindow() }; guard let state = snapshot else { return }
-        resetInteraction(); snapshot?.automaticFolding = enabled; if !state.automaticFolding { snapshot?.foldingEdge = .top }
+        resetInteraction()
+        if enabled { snapshot?.dockedEdge = nil; snapshot?.behavior = .fold }
+        else if state.automaticFolding { snapshot?.behavior = .normal }
+        if !state.automaticFolding { snapshot?.foldingEdge = .top }
         fitFoldingWindow(); let fitted = snapshot?.frame ?? state.frame
         snapshot?.isFolded = enabled && !state.isLocked && !fitted.insetBy(dx: -8, dy: -8).containsInclusive(pointer)
-        if enabled { snapshot?.automaticHiding = false; snapshot?.isVisible = true; previousPointer = pointer } else { snapshot?.foldingEdge = .top }
+        if enabled { snapshot?.isVisible = true; previousPointer = pointer } else { snapshot?.foldingEdge = .top }
     }
 
     public func samplePointer(_ pointer: CGPoint, for id: UUID, editing: Bool = false) {
-        guard snapshot?.id == id, geometryWindowID != id else { return }; fitFoldingWindow(); guard let state = snapshot else { return }
+        guard snapshot?.id == id, geometry == nil else { return }; fitFoldingWindow(); guard let state = snapshot else { return }
+        if let edge = state.dockedEdge, let screenFrame {
+            defer { previousPointer = pointer }
+            if editing && state.isVisible && !state.isLocked { return }
+            let strip = edge.wakeStrip(for: state.frame, on: screenFrame)
+            if state.isVisible {
+                // Keep the path from the physical edge across the Dock or menu bar open.
+                let hold = state.frame.union(strip).insetBy(dx: -8, dy: -8).intersection(screenFrame)
+                snapshot?.isVisible = hold.containsInclusive(pointer)
+            } else if strip.containsInclusive(pointer), previousPointer.map(strip.containsInclusive) != true {
+                snapshot?.isVisible = true
+            }
+            return
+        }
         if state.automaticFolding {
             guard state.isVisible, !state.isLocked else { return }; defer { previousPointer = pointer }
             if editing { snapshot?.isFolded = false; return }
@@ -90,12 +152,21 @@ public final class WindowBehaviorController {
         snapshot?.isVisible = outer.containsInclusive(pointer) && (state.isVisible || !insideInner || enteredFromOutside)
     }
 
-    public func hide() { resetInteraction(); snapshot?.isVisible = false; snapshot?.automaticHiding = false; snapshot?.automaticFolding = false; snapshot?.isFolded = false }
+    public func hide() { resetInteraction(); snapshot?.isVisible = false; snapshot?.behavior = .normal; snapshot?.dockedEdge = nil; snapshot?.isFolded = false }
     public func recover() {
         fitFoldingWindow(); resetInteraction(); snapshot?.isVisible = true; snapshot?.isLocked = false
-        snapshot?.automaticHiding = false; snapshot?.automaticFolding = false; snapshot?.isFolded = false; snapshot?.foldingEdge = .top
+        snapshot?.behavior = .normal; snapshot?.dockedEdge = nil; snapshot?.isFolded = false; snapshot?.foldingEdge = .top
     }
-    public func close() { resetInteraction(); snapshot = nil; visibleFrame = nil }
+    public func close() { resetInteraction(); snapshot = nil; visibleFrame = nil; screenFrame = nil }
+
+    private func fitDockedWindow(constrainSize: Bool = false) {
+        guard let state = snapshot, let edge = state.dockedEdge, let area = visibleFrame else { return }
+        var frame = state.frame
+        if constrainSize {
+            frame.size = CGSize(width: min(frame.width, area.width), height: min(frame.height, area.height))
+        }
+        snapshot?.frame = edge.align(frame, in: area)
+    }
 
     private func fitFoldingWindow() {
         guard let state = snapshot, state.automaticFolding, let screen = visibleFrame else { return }
@@ -124,7 +195,8 @@ public final class WindowGroupController {
     public enum Command {
         case setLocked(Bool), hide, recover, close
         case automaticHiding(Bool, pointer: CGPoint), automaticFolding(Bool, pointer: CGPoint)
-        case pointer(CGPoint, editing: Bool), frame(CGRect), visibleFrame(CGRect), beginGeometry, endGeometry(pointer: CGPoint)
+        case pointer(CGPoint, editing: Bool), frame(CGRect), visibleFrame(CGRect, screenFrame: CGRect? = nil)
+        case beginDrag, beginGeometry, endGeometry(pointer: CGPoint, editing: Bool = false)
     }
     private var hoveredWindow: UUID?, controllers: [UUID: WindowBehaviorController] = [:], order: [UUID] = []
     public init() {}
@@ -148,9 +220,10 @@ public final class WindowGroupController {
         case .automaticFolding(let v, let p): c.setAutomaticFolding(v, pointer: p)
         case .pointer(let p, let e): c.samplePointer(p, for: id, editing: e)
         case .frame(let f): c.updateFrame(f, for: id)
-        case .visibleFrame(let f): c.updateVisibleFrame(f)
+        case .visibleFrame(let f, let screen): c.updateVisibleFrame(f, screenFrame: screen)
+        case .beginDrag: c.beginGeometryChange(for: id, dragging: true)
         case .beginGeometry: c.beginGeometryChange(for: id)
-        case .endGeometry(let p): c.endGeometryChange(pointer: p, for: id)
+        case .endGeometry(let p, let editing): c.endGeometryChange(pointer: p, for: id, editing: editing)
         }
         if let h = hoveredWindow, snapshot(for: h)?.isVisible != true { hoveredWindow = nil }
     }

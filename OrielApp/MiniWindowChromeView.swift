@@ -102,6 +102,8 @@ final class MiniWindowChromeView: NSView {
         dismissTooltip(); let p = convert(event.locationInWindow, from: nil)
         guard p.y >= 6, p.y < 28, p.x >= 6, p.x < bounds.width - 6 else { super.mouseDown(with: event); return }; dragAction(event)
     }
+    override func mouseDragged(with event: NSEvent) { dragAction(event) }
+    override func mouseUp(with event: NSEvent) { dragAction(event) }
     override func resetCursorRects() {
         super.resetCursorRects(); var start: CGFloat = 6, occupied = toolbarButtons.filter { !$0.isHidden }.map(\.frame)
         if !tabSwitcher.isHidden { occupied.append(tabSwitcher.frame) }
@@ -289,6 +291,8 @@ final class MiniWindowChromeView: NSView {
     var onRename: (() -> Void)?
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) { if event.clickCount == 2 { onRename?() } else { nextResponder?.mouseDown(with: event) } }
+    override func mouseDragged(with event: NSEvent) { nextResponder?.mouseDragged(with: event) }
+    override func mouseUp(with event: NSEvent) { nextResponder?.mouseUp(with: event) }
 }
 
 @MainActor
