@@ -3,10 +3,12 @@ import OrielReading
 
 public struct NovelPageView: NSViewRepresentable {
     let bookID: String, chapter: NovelChapter, index: Int, offset: Int, highlight: NSRange?, simplified: Bool, fontSize: CGFloat
+    let accessibilityText: String
     let onPosition: (Int) -> Void, onTurn: (Int) -> Void, onPreviousChapterEnd: (() -> Void)?
     public init(bookID: String, chapter: NovelChapter, index: Int, offset: Int, highlight: NSRange?, simplified: Bool, fontSize: CGFloat,
+                accessibilityText: String = "小说正文",
                 onPosition: @escaping (Int) -> Void, onTurn: @escaping (Int) -> Void, onPreviousChapterEnd: (() -> Void)? = nil) {
-        self.bookID = bookID; self.chapter = chapter; self.index = index; self.offset = offset; self.highlight = highlight
+        self.accessibilityText = accessibilityText; self.bookID = bookID; self.chapter = chapter; self.index = index; self.offset = offset; self.highlight = highlight
         self.simplified = simplified; self.fontSize = fontSize; self.onPosition = onPosition; self.onTurn = onTurn; self.onPreviousChapterEnd = onPreviousChapterEnd
     }
     public func makeNSView(context: Context) -> NovelPageScroll { NovelPageScroll() }
@@ -46,13 +48,15 @@ public final class NovelPageScroll: NSScrollView {
     func show(_ page: NovelPageView) {
         let changed = bookID != page.bookID || chapterIndex != page.index
         onPosition = page.onPosition; reader.turn = page.onTurn; reader.previousEnd = page.onPreviousChapterEnd
+        if reader.accessibilityLabel() != page.accessibilityText { reader.setAccessibilityLabel(page.accessibilityText) }
         let scriptChanged = simplified != page.simplified; guard changed || scriptChanged || size != page.fontSize else { return }
         if changed || scriptChanged { simplified = page.simplified; displayChapter = simplified ? page.chapter.simplified() : page.chapter }
         guard let displayChapter else { return }
         let target = changed ? page.offset : anchor; restoring = true; defer { restoring = false }
         bookID = page.bookID; chapterIndex = page.index; size = page.fontSize
         let hs = NSMutableParagraphStyle(); hs.paragraphSpacing = max(6, size * 0.6)
-        let bs = NSMutableParagraphStyle(); bs.lineSpacing = max(2, size * 0.22); bs.paragraphSpacing = 2
+        // Long-form CJK reading: ~1.55× line height and a visible gap between paragraphs.
+        let bs = NSMutableParagraphStyle(); bs.lineHeightMultiple = size < 12 ? 1.3 : 1.55; bs.paragraphSpacing = max(2, size * 0.45)
         let text = NSMutableAttributedString(string: displayChapter.title + "\n", attributes: [.font: NSFont.systemFont(ofSize: size + 1, weight: .semibold), .foregroundColor: NSColor.labelColor, .paragraphStyle: hs])
         prefix = text.length
         let font = NSFont(name: "Songti SC", size: size) ?? .systemFont(ofSize: size)
@@ -88,7 +92,7 @@ public final class NovelPageScroll: NSScrollView {
             container.widthTracksTextView = true; container.size = NSSize(width: max(0, contentSize.width - 2 * reader.textContainerInset.width), height: container.size.height)
         }
         anchor = target; guard contentSize.width > 1, contentSize.height > 1, storage.length > 0 else { return }; laidOutWidth = contentSize.width
-        let inset = NSSize(width: contentSize.width < 140 ? 2 : 6, height: contentSize.height < 40 ? 1 : 5)
+        let inset = NSSize(width: Self.horizontalInset(width: contentSize.width, fontSize: size), height: contentSize.height < 40 ? 1 : 5)
         if reader.textContainerInset != inset { reader.textContainerInset = inset }
         reader.setFrameSize(.init(width: contentSize.width, height: max(1, reader.frame.height))); manager.ensureLayout(for: container)
         let height = ceil(manager.usedRect(for: container).height + 2 * reader.textContainerInset.height)
@@ -118,6 +122,12 @@ public final class NovelPageScroll: NSScrollView {
             }
         }
         wheelTimer = t; RunLoop.main.add(t, forMode: .common)
+    }
+
+    /// Side margin: 12 pt normally, growing on wide windows so a line holds at most ~38 characters.
+    static func horizontalInset(width: CGFloat, fontSize: CGFloat) -> CGFloat {
+        guard width >= 140 else { return 2 }
+        return max(width < 220 ? 8 : 12, ((width - fontSize * 38) / 2).rounded(.down))
     }
 
     private func stopWheelAnimation() { wheelTimer?.invalidate(); wheelTimer = nil; wheelTargetY = nil }

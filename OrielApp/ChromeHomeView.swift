@@ -39,10 +39,10 @@ final class ChromeHomeView: NSView {
     }
     func relocalize() {
         welcome.attributedStringValue = Self.welcomeText()
-        for (k, b) in tiles { b.title = k.title; b.setAccessibilityLabel(k.title); b.toolTip = b.isEnabled ? L("打开") + k.title : nil; b.needsDisplay = true }
+        for (k, b) in tiles { b.title = k.title; b.setAccessibilityLabel(k.title); b.toolTip = b.isEnabled ? L("打开%@", k.title) : nil; b.needsDisplay = true }
     }
     func setBackgroundOpacity(_ background: CGFloat) { tiles.forEach { $0.button.restingFill = background }; needsDisplay = true }
-    func setActionsEnabled(_ enabled: Bool) { tiles.forEach { $0.button.isEnabled = enabled; $0.button.toolTip = enabled ? L("打开") + $0.kind.title : nil } }
+    func setActionsEnabled(_ enabled: Bool) { tiles.forEach { $0.button.isEnabled = enabled; $0.button.toolTip = enabled ? L("打开%@", $0.kind.title) : nil } }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); welcome.attributedStringValue = Self.welcomeText(); tiles.forEach { $0.button.needsDisplay = true }; needsDisplay = true }
     @objc private func tilePressed(_ sender: HomeTileButton) { onOpenPage?(sender.kind) }
 
@@ -60,12 +60,14 @@ final class ChromeHomeView: NSView {
     override func layout() {
         super.layout()
         if bounds.width < 216 || bounds.height < 190 {
-            welcome.isHidden = true; let n = CGFloat(tiles.count), side = min(40, bounds.height, max(0, bounds.width - 6) / n), total = n * side + 2 * (n - 1)
+            welcome.isHidden = true; let n = CGFloat(tiles.count), side = min(40, bounds.height, max(0, bounds.width - 2 * (n - 1)) / n), total = n * side + 2 * (n - 1)
             for (i, (_, b)) in tiles.enumerated() { b.compact = true; b.frame = NSRect(x: bounds.midX - total / 2 + CGFloat(i) * (side + 2), y: bounds.midY - side / 2, width: side, height: side) }
             return
         }
-        let m: CGFloat = 12, th: CGFloat = 72, gap: CGFloat = 6, cols = 3, rows = Int((CGFloat(tiles.count) / 3).rounded(.up))
-        let tw = min(76, (bounds.width - 2 * m - 2 * gap) / 3), gh = CGFloat(rows) * th + CGFloat(rows - 1) * gap
+        // One row when every tile fits at full width (wide windows), otherwise rows of three.
+        let m: CGFloat = 12, th: CGFloat = 72, gap: CGFloat = 6, all = tiles.count
+        let cols = bounds.width - 2 * m >= CGFloat(all) * 76 + CGFloat(all - 1) * gap ? all : 3, rows = Int((CGFloat(all) / CGFloat(cols)).rounded(.up))
+        let tw = min(76, (bounds.width - 2 * m - CGFloat(cols - 1) * gap) / CGFloat(cols)), gh = CGFloat(rows) * th + CGFloat(rows - 1) * gap
         let wh = ceil(welcome.intrinsicContentSize.height), wgap: CGFloat = 14, showW = gh + wh + wgap <= bounds.height - 2 * m
         var y = max(m, (bounds.height - gh - (showW ? wh + wgap : 0)) / 2); welcome.isHidden = !showW
         if showW { welcome.frame = NSRect(x: m, y: y, width: bounds.width - 2 * m, height: wh); y += wh + wgap }

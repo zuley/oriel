@@ -4,15 +4,27 @@ import WebKit
 @MainActor
 final class BrowserView: NSView, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, NSTextFieldDelegate {
     private static let toolbarHeight: CGFloat = 30
+    /// Below these widths the toolbar drops back / forward and reload; the ··· menu then offers them instead.
+    static let navigationMinWidth: CGFloat = 200, reloadMinWidth: CGFloat = 150
     var onTitleChange: (() -> Void)?
     private let webView: WKWebView, bookmarks: BrowserBookmarks, defaults: UserDefaults, downloadFolder: URL?, revealDownload: (URL) -> Void
     private let backButton = ToolbarButton(), forwardButton = ToolbarButton(), reloadButton = ToolbarButton(), menuButton = ToolbarButton()
-    private let addressPill = AddressPill(), addressField = AddressField(), secureIcon = NSImageView(), divider = NSView(), progressBar = NSView()
+    private let downloadButton = ToolbarButton(), downloadRing = DownloadRing()
+    private let addressPill = AddressPill(), addressField = AddressField(), secureIcon = PillIcon(), starIcon = PillIcon(), divider = NSView(), progressBar = NSView()
+    private var lockImage: NSImage?, insecureImage: NSImage?
     private var addressEditing = false, typedAddress = "", pageEditing = false
     private var crashReloads: Int? = 0
     private let scriptHandler = EditingScriptHandler()
-    private var observations: [NSKeyValueObservation] = [], downloads: [ObjectIdentifier: (download: WKDownload, file: BrowserDownloadFile?)] = [:]
+    private var observations: [NSKeyValueObservation] = []
     private var errorURL: URL?, reportedTitle = "", isDisposed = false, userAgent: BrowserUserAgent
+
+    private struct ActiveDownload { let id = UUID(), download: WKDownload; var file: BrowserDownloadFile?; let order: Int }
+    /// Finished or failed downloads stay visible in the toolbar for a short while after the last one ends.
+    private enum DownloadNotice { case finished(URL), failed(String) }
+    enum DownloadStatus: Equatable { case idle, active(fraction: Double?), finished(URL), failed }
+    private var downloads: [ObjectIdentifier: ActiveDownload] = [:], downloadCounter = 0, downloadIcon = ""
+    private var downloadNotice: DownloadNotice?, noticeTimer: Timer?, progressTimer: Timer?
+    static let downloadNoticeDuration: TimeInterval = 8
 
     override var isFlipped: Bool { true }
     var pageTitle: String { (webView.title?.isEmpty == false ? webView.title : nil) ?? webView.url?.host ?? BrowserPages.startTitle }
@@ -24,6 +36,15 @@ final class BrowserView: NSView, WKNavigationDelegate, WKUIDelegate, WKDownloadD
     var canGoForward: Bool { webView.canGoForward }
     var isEditingAddress: Bool { (window?.firstResponder as? NSTextView)?.delegate === addressField }
     var hasEditingFocus: Bool { isEditingAddress || pageEditing }
+    /// Closing the tab or window cancels these; callers confirm first (see `CloseGuard.confirmation`).
+    var hasActiveDownloads: Bool { !downloads.isEmpty }
+    var activeDownloads: [CloseGuard.Activity] { sortedDownloads.map { .init(id: .download($0.id), title: downloadName($0)) } }
+    var downloadStatus: DownloadStatus {
+        if !downloads.isEmpty { return .active(fraction: BrowserDownloadProgress.fraction(sortedDownloads.map { ($0.download.progress.completedUnitCount, $0.download.progress.totalUnitCount) })) }
+        switch downloadNotice { case .finished(let url)?: return .finished(url); case .failed?: return .failed; case nil: return .idle }
+    }
+    private var sortedDownloads: [ActiveDownload] { downloads.values.sorted { $0.order < $1.order } }
+    private func downloadName(_ d: ActiveDownload) -> String { d.file?.filename ?? L("未命名文件") }
 
     init(frame: NSRect, bookmarks: BrowserBookmarks = .shared, defaults: UserDefaults = .standard,
          downloadFolder: URL? = nil, revealDownload: @escaping (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }) {
@@ -33,23 +54,26 @@ final class BrowserView: NSView, WKNavigationDelegate, WKUIDelegate, WKDownloadD
         cfg.userContentController.addUserScript(WKUserScript(source: EditingScriptHandler.script, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         cfg.userContentController.add(scriptHandler, name: EditingScriptHandler.name)
         webView = WKWebView(frame: .zero, configuration: cfg); super.init(frame: frame); wantsLayer = true
-        for (btn, act) in [(backButton, #selector(goBack)), (forwardButton, #selector(goForward)), (reloadButton, #selector(reloadPressed)), (menuButton, #selector(showMenu))] {
+        for (btn, act) in [(backButton, #selector(goBack)), (forwardButton, #selector(goForward)), (reloadButton, #selector(reloadPressed)), (menuButton, #selector(showMenu)), (downloadButton, #selector(downloadPressed))] {
             btn.imagePosition = .imageOnly; btn.isBordered = false; btn.contentTintColor = ChromePalette.ink; btn.target = self; btn.action = act; addSubview(btn)
         }
+        downloadButton.isHidden = true; downloadRing.frame = NSRect(x: 3, y: 3, width: 18, height: 18); downloadButton.addSubview(downloadRing)
         addSubview(addressPill); addressPill.onFocusRequest = { [weak self] in self?.focusAddress() }
         addressField.font = .systemFont(ofSize: 12); addressField.isBordered = false; addressField.isBezeled = false; addressField.cell?.isScrollable = true
         addressField.drawsBackground = false; addressField.textColor = ChromePalette.ink; addressField.focusRingType = .none
         addressField.lineBreakMode = .byTruncatingTail; addressField.usesSingleLineMode = true; addressField.alignment = .center
         addressField.delegate = self; addressField.target = self; addressField.action = #selector(submitAddress)
         addressField.onWillFocus = { [weak self] in self?.beginAddressEditing() }; addressPill.addSubview(addressField)
-        secureIcon.contentTintColor = OrielPalette.secondary; secureIcon.imageScaling = .scaleNone; secureIcon.isHidden = true; addressPill.addSubview(secureIcon)
+        for icon in [secureIcon, starIcon] { icon.contentTintColor = OrielPalette.secondary; icon.imageScaling = .scaleNone; icon.isHidden = true; addressPill.addSubview(icon) }
         divider.wantsLayer = true; addSubview(divider); progressBar.wantsLayer = true; progressBar.isHidden = true; addSubview(progressBar); refreshAppearance()
         scriptHandler.onChange = { [weak self] in self?.pageEditing = $0 }
         webView.navigationDelegate = self; webView.uiDelegate = self; webView.allowsMagnification = true; webView.allowsBackForwardNavigationGestures = true
         webView.customUserAgent = userAgent.string; addSubview(webView)
         func watch<V>(_ kp: KeyPath<WKWebView, V>) -> NSKeyValueObservation { webView.observe(kp, options: []) { [weak self] _, _ in MainActor.assumeIsolated { self?.refreshState() } } }
-        observations = [watch(\.title), watch(\.url), watch(\.canGoBack), watch(\.canGoForward), watch(\.isLoading), watch(\.estimatedProgress)]
+        observations = [watch(\.title), watch(\.url), watch(\.canGoBack), watch(\.canGoForward), watch(\.isLoading), watch(\.estimatedProgress),
+                        watch(\.serverTrust), watch(\.hasOnlySecureContent)]
         relocalize(); NotificationCenter.default.addObserver(self, selector: #selector(relocalize), name: .orielLanguageDidChange, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(bookmarksChanged), name: .orielBrowserBookmarksDidChange, object: bookmarks)
     }
     required init?(coder: NSCoder) { nil }
     deinit { NotificationCenter.default.removeObserver(self) }
@@ -59,10 +83,13 @@ final class BrowserView: NSView, WKNavigationDelegate, WKUIDelegate, WKDownloadD
             b.image = NSImage.orielSymbol(s, L(k)); b.toolTip = L(k); b.setAccessibilityLabel(L(k))
         }
         addressField.placeholderString = L("搜索或输入网址"); addressField.setAccessibilityLabel(L("地址栏"))
-        secureIcon.image = NSImage.orielSymbol("lock.fill", L("安全连接"), size: 9)
+        lockImage = NSImage.orielSymbol("lock.fill", L("安全连接"), size: 9); insecureImage = NSImage.orielSymbol("exclamationmark.triangle", L("连接不安全"), size: 9)
+        starIcon.image = NSImage.orielSymbol("star.fill", L("已收藏"), size: 9); starIcon.toolTip = L("已收藏"); starIcon.setAccessibilityLabel(L("已收藏"))
+        downloadButton.setAccessibilityLabel(L("下载")); downloadIcon = ""
         if webView.url?.scheme?.lowercased() == "about" { showStartPage() }
-        refreshState()
+        refreshState(); refreshDownloads()
     }
+    @objc private func bookmarksChanged() { if !isDisposed { layoutAddress() } }
 
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); refreshAppearance() }
     private func refreshAppearance() {
@@ -70,25 +97,38 @@ final class BrowserView: NSView, WKNavigationDelegate, WKUIDelegate, WKDownloadD
             layer?.backgroundColor = OrielPalette.surface.cgColor; divider.layer?.backgroundColor = ChromePalette.divider.cgColor
             progressBar.layer?.backgroundColor = OrielPalette.accent.cgColor
         }
-        addressPill.refreshAppearance(); [backButton, forwardButton, reloadButton, menuButton].forEach { $0.refreshAppearance() }
+        addressPill.refreshAppearance(); [backButton, forwardButton, reloadButton, menuButton, downloadButton].forEach { $0.refreshAppearance() }
     }
 
     override func layout() {
         super.layout(); let h = Self.toolbarHeight, w = bounds.width; var x: CGFloat = 3
-        for (btn, vis) in [(backButton, w >= 200), (forwardButton, w >= 200), (reloadButton, w >= 150)] {
+        for (btn, vis) in [(backButton, w >= Self.navigationMinWidth), (forwardButton, w >= Self.navigationMinWidth), (reloadButton, w >= Self.reloadMinWidth)] {
             btn.isHidden = !vis; if vis { btn.frame = NSRect(x: x, y: 3, width: 24, height: 24); x += 24 }
         }
         let menuX = max(x, w - 27); menuButton.frame = NSRect(x: menuX, y: 3, width: 24, height: 24)
-        addressPill.frame = NSRect(x: x + 2, y: 4, width: max(0, menuX - x - 4), height: 22); layoutAddress()
+        var pillEnd = menuX
+        if !downloadButton.isHidden { pillEnd = max(x, menuX - 24); downloadButton.frame = NSRect(x: pillEnd, y: 3, width: 24, height: 24) }
+        addressPill.frame = NSRect(x: x + 2, y: 4, width: max(0, pillEnd - x - 4), height: 22); layoutAddress()
         divider.frame = NSRect(x: 0, y: h - 1, width: w, height: 1); webView.frame = NSRect(x: 0, y: h, width: w, height: max(0, bounds.height - h)); layoutProgress()
     }
 
     private func layoutAddress() {
-        let w = addressPill.bounds.width, ph = addressPill.bounds.height
-        secureIcon.isHidden = addressEditing || w < 120 || !BrowserAddress.isSecure(webView.url)
+        let w = addressPill.bounds.width, ph = addressPill.bounds.height, url = webView.url, roomy = !addressEditing && w >= 120
+        // A local failure page can have an HTTPS base URL, and a provisional navigation can still carry the previous page's trust.
+        let indicator = roomy && errorURL == nil && !webView.isLoading
+            ? BrowserAddress.connectionIndicator(for: url, hasServerTrust: webView.serverTrust != nil, hasOnlySecureContent: webView.hasOnlySecureContent) : nil
+        secureIcon.isHidden = indicator == nil
+        if let indicator {
+            let secure = indicator == .secure
+            let label = secure ? L("安全连接") : L("连接不安全"); secureIcon.image = secure ? lockImage : insecureImage
+            if secureIcon.toolTip != label { secureIcon.toolTip = label; secureIcon.setAccessibilityLabel(label) }
+        } else if secureIcon.toolTip != nil {
+            secureIcon.toolTip = nil; secureIcon.setAccessibilityLabel(nil)
+        }
         secureIcon.frame = NSRect(x: 8, y: (ph - 12) / 2, width: 12, height: 12)
-        let lead: CGFloat = addressEditing ? 6 : (w >= 120 ? 22 : 6), th = min(ph, ceil(addressField.cell?.cellSize.height ?? ph))
-        addressField.frame = NSRect(x: lead, y: (ph - th) / 2, width: max(0, w - lead - 6), height: th)
+        starIcon.isHidden = !roomy || !bookmarks.contains(url); starIcon.frame = NSRect(x: w - 20, y: (ph - 12) / 2, width: 12, height: 12)
+        let lead: CGFloat = roomy ? 22 : 6, trail: CGFloat = starIcon.isHidden ? 6 : 22, th = min(ph, ceil(addressField.cell?.cellSize.height ?? ph))
+        addressField.frame = NSRect(x: lead, y: (ph - th) / 2, width: max(0, w - lead - trail), height: th)
     }
 
     private func beginAddressEditing() {
@@ -139,9 +179,9 @@ final class BrowserView: NSView, WKNavigationDelegate, WKUIDelegate, WKDownloadD
     func dispose() {
         guard !isDisposed else { return }; isDisposed = true; observations.removeAll(); onTitleChange = nil; webView.stopLoading()
         webView.navigationDelegate = nil; webView.uiDelegate = nil; webView.configuration.userContentController.removeScriptMessageHandler(forName: EditingScriptHandler.name)
-        scriptHandler.onChange = nil; addressField.delegate = nil
-        for e in downloads.values { e.download.delegate = nil; e.download.cancel { [f = e.file] _ in f?.discardStaging() } }
-        downloads.removeAll(); webView.removeFromSuperview(); removeFromSuperview()
+        scriptHandler.onChange = nil; addressField.delegate = nil; NotificationCenter.default.removeObserver(self)
+        cancelDownloads(); progressTimer?.invalidate(); progressTimer = nil; noticeTimer?.invalidate(); noticeTimer = nil
+        webView.removeFromSuperview(); removeFromSuperview()
     }
 
     @objc private func reloadPressed() { if webView.isLoading { webView.stopLoading() } else { reload() } }
@@ -150,11 +190,18 @@ final class BrowserView: NSView, WKNavigationDelegate, WKUIDelegate, WKDownloadD
         guard selector == #selector(NSResponder.cancelOperation(_:)) else { return false }; window?.makeFirstResponder(webView); return true
     }
 
-    @objc private func showMenu() {
+    @objc private func showMenu() { makeMenu().popUp(positioning: nil, at: NSPoint(x: menuButton.frame.minX, y: menuButton.frame.maxY + 2), in: self) }
+
+    func makeMenu() -> NSMenu {
         let menu = NSMenu(); menu.autoenablesItems = false
-        let url = webView.url, isWeb = BrowserAddress.isWebScheme(url), bookmarked = bookmarks.contains(url)
+        let url = webView.url, isWeb = BrowserAddress.isWebScheme(url), bookmarked = bookmarks.contains(url), w = bounds.width
         func cmd(_ title: String, _ action: Selector, enabled: Bool = true, key: String = "") {
             let item = menu.add(title, target: self, action: action, key: key, enabled: enabled); if !key.isEmpty { item.keyEquivalentModifierMask = .command }
+        }
+        if w < Self.navigationMinWidth || w < Self.reloadMinWidth {
+            if w < Self.navigationMinWidth { cmd(L("后退"), #selector(goBack), enabled: canGoBack, key: "["); cmd(L("前进"), #selector(goForward), enabled: canGoForward, key: "]") }
+            if w < Self.reloadMinWidth { if webView.isLoading { cmd(L("停止"), #selector(reloadPressed)) } else { cmd(L("刷新"), #selector(reloadPressed), key: "r") } }
+            menu.addItem(.separator())
         }
         cmd(bookmarked ? L("取消收藏此页") : L("收藏此页"), #selector(toggleBookmark), enabled: isWeb || bookmarked, key: "d")
         let fav = NSMenu(); fav.autoenablesItems = false
@@ -166,12 +213,12 @@ final class BrowserView: NSView, WKNavigationDelegate, WKUIDelegate, WKDownloadD
         uaMenu.addItem(.separator())
         if case .custom(let v) = userAgent { uaMenu.add(L("自定义…"), target: self, action: #selector(editCustomUserAgent), state: .on, toolTip: v) }
         else { uaMenu.add(L("自定义…"), target: self, action: #selector(editCustomUserAgent)) }
-        menu.add("User Agent（\(userAgent.title)）", submenu: uaMenu); menu.addItem(.separator())
+        menu.add(L("User Agent（%@）", userAgent.title), submenu: uaMenu); menu.addItem(.separator())
         cmd(L("放大"), #selector(zoomIn), key: "="); cmd(L("缩小"), #selector(zoomOut), key: "-")
         cmd(L("实际大小（%@）", "\(Int((webView.pageZoom * 100).rounded()))%"), #selector(resetZoom), key: "0"); menu.addItem(.separator())
         cmd(L("在默认浏览器中打开"), #selector(openExternally), enabled: isWeb); cmd(L("拷贝链接"), #selector(copyLink), enabled: isWeb)
         menu.addItem(.separator()); cmd(L("清除浏览数据…"), #selector(clearBrowsingData))
-        menu.popUp(positioning: nil, at: NSPoint(x: menuButton.frame.minX, y: menuButton.frame.maxY + 2), in: self)
+        return menu
     }
 
     @objc private func openBookmark(_ sender: NSMenuItem) { if let url = sender.representedObject as? URL { load(url) } }
@@ -181,7 +228,7 @@ final class BrowserView: NSView, WKNavigationDelegate, WKUIDelegate, WKDownloadD
     @objc private func editCustomUserAgent() {
         guard let window else { return }
         let field = ValidatedField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
-        field.placeholderString = BrowserUserAgent.iPhone.string; field.setAccessibilityLabel("User Agent")
+        field.placeholderString = BrowserUserAgent.iPhone.string; field.setAccessibilityLabel(L("User Agent"))
         field.validate = { BrowserUserAgent.validatedCustom($0) != nil }
         if case .custom(let v) = userAgent { field.stringValue = v }
         let alert = NSAlert.make(L("自定义 User Agent"), L("单行文本，最多 %@ 个字符。保存后当前页面会重新加载。", "\(BrowserUserAgent.customLimit)"), buttons: [L("保存"), L("取消")], accessory: field)
@@ -213,7 +260,11 @@ final class BrowserView: NSView, WKNavigationDelegate, WKUIDelegate, WKDownloadD
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse) async -> WKNavigationResponsePolicy { response.canShowMIMEType ? .allow : .download }
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { receive(download) }
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) { receive(download) }
-    private func receive(_ download: WKDownload) { guard !isDisposed else { download.cancel { _ in }; return }; downloads[ObjectIdentifier(download)] = (download, nil); download.delegate = self }
+    private func receive(_ download: WKDownload) {
+        guard !isDisposed else { download.cancel { _ in }; return }
+        downloadCounter += 1; downloads[ObjectIdentifier(download)] = ActiveDownload(download: download, file: nil, order: downloadCounter); download.delegate = self
+        clearDownloadNotice(); refreshDownloads()
+    }
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { pageEditing = false }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { showFailure(error, in: webView) }
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { showFailure(error, in: webView) }
@@ -229,7 +280,7 @@ final class BrowserView: NSView, WKNavigationDelegate, WKUIDelegate, WKDownloadD
         if (e.domain == WKError.errorDomain && e.code == WKError.webContentProcessTerminated.rawValue) || (e.domain == NSURLErrorDomain && e.code == NSURLErrorCancelled)
             || (e.domain == "WebKitErrorDomain" && e.code == 102) { return }
         errorURL = e.userInfo[NSURLErrorFailingURLErrorKey] as? URL ?? webView.url
-        webView.loadHTMLString(BrowserPages.failure(url: errorURL, message: e.localizedDescription), baseURL: errorURL)
+        webView.loadHTMLString(BrowserPages.failure(url: errorURL, message: BrowserPages.failureMessage(for: e)), baseURL: errorURL)
     }
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
@@ -256,17 +307,98 @@ final class BrowserView: NSView, WKNavigationDelegate, WKUIDelegate, WKDownloadD
         let id = ObjectIdentifier(download); guard !isDisposed, downloads[id] != nil else { completionHandler(nil); return }
         do {
             let folder = try downloadFolder ?? FileManager.default.url(for: .downloadsDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-            let file = try BrowserDownloadFile(in: folder, suggestedFilename: suggestedFilename); downloads[id]?.file = file; completionHandler(file.temporaryURL)
-        } catch { downloads.removeValue(forKey: id); completionHandler(nil); inform(L("下载失败"), error.localizedDescription) }
+            let file = try BrowserDownloadFile(in: folder, suggestedFilename: suggestedFilename); downloads[id]?.file = file; completionHandler(file.temporaryURL); refreshDownloads()
+        } catch { downloads.removeValue(forKey: id); completionHandler(nil); failDownload(error.localizedDescription) }
     }
     func downloadDidFinish(_ download: WKDownload) {
-        guard let file = downloads.removeValue(forKey: ObjectIdentifier(download))?.file else { return }; defer { file.discardStaging() }
-        do { revealDownload(try file.publish()) } catch { inform(L("下载失败"), L("%@：%@", file.filename, error.localizedDescription)) }
+        guard let entry = downloads.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        guard let file = entry.file else { refreshDownloads(); return }; defer { file.discardStaging() }
+        do { let url = try file.publish(); postDownloadNotice(.finished(url)); revealDownload(url) }
+        catch { failDownload(L("%@：%@", file.filename, error.localizedDescription)) }
     }
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
         guard let entry = downloads.removeValue(forKey: ObjectIdentifier(download)) else { return }; entry.file?.discardStaging()
-        inform(L("下载失败"), entry.file.map { L("%@：%@", $0.filename, error.localizedDescription) } ?? error.localizedDescription)
+        let e = error as NSError; if e.domain == NSURLErrorDomain, e.code == NSURLErrorCancelled { refreshDownloads(); return }
+        failDownload(entry.file.map { L("%@：%@", $0.filename, error.localizedDescription) } ?? error.localizedDescription)
     }
+
+    private func failDownload(_ detail: String) { postDownloadNotice(.failed(detail)); inform(L("下载失败"), detail) }
+    private func postDownloadNotice(_ notice: DownloadNotice) {
+        downloadNotice = notice; noticeTimer?.invalidate()
+        noticeTimer = Timer.common(interval: Self.downloadNoticeDuration) { [weak self] in self?.clearDownloadNotice() }; refreshDownloads()
+    }
+    private func clearDownloadNotice() {
+        noticeTimer?.invalidate(); noticeTimer = nil; guard downloadNotice != nil else { return }; downloadNotice = nil; refreshDownloads()
+    }
+    private func cancelDownloads() {
+        let entries = downloads.values; downloads.removeAll()
+        for entry in entries {
+            entry.download.delegate = nil
+            entry.download.cancel(nil)
+            // The process can exit before WebKit calls a cancellation completion handler.
+            entry.file?.discardStaging()
+        }
+    }
+    @objc func cancelAllDownloads() { cancelDownloads(); refreshDownloads() }
+
+    private var downloadLines: [String] {
+        sortedDownloads.map { d in
+            d.file == nil ? L("准备下载…") : L("正在下载「%@」 · %@", downloadName(d), BrowserDownloadProgress.label(completed: d.download.progress.completedUnitCount, total: d.download.progress.totalUnitCount))
+        }
+    }
+
+    /// Toolbar indicator: an arrow inside a progress ring while files download, then a short-lived done / failed mark.
+    private func refreshDownloads() {
+        guard !isDisposed else { return }
+        let status = downloadStatus, wasHidden = downloadButton.isHidden, icon: String, tint: NSColor, help: String
+        switch status {
+        case .idle: icon = ""; tint = ChromePalette.ink; help = ""
+        case .active(let fraction): icon = "arrow.down"; tint = ChromePalette.ink; help = downloadLines.joined(separator: "\n"); downloadRing.progress = fraction
+        case .finished(let url): icon = "checkmark.circle"; tint = ChromePalette.ink; help = L("已下载「%@」，点按在 Finder 中显示", url.lastPathComponent)
+        case .failed:
+            icon = "exclamationmark.circle"; tint = OrielPalette.amber
+            if case .failed(let detail)? = downloadNotice { help = L("%@：%@", L("下载失败"), detail) } else { help = L("下载失败") }
+        }
+        if icon != downloadIcon { downloadIcon = icon; downloadButton.image = icon.isEmpty ? nil : NSImage.orielSymbol(icon, L("下载"), size: icon == "arrow.down" ? 9 : 12) }
+        downloadButton.contentTintColor = tint; downloadRing.isHidden = icon != "arrow.down"
+        if downloadButton.toolTip != help { downloadButton.toolTip = help; downloadButton.setAccessibilityValue(help) }
+        downloadButton.isHidden = status == .idle; if wasHidden != downloadButton.isHidden { needsLayout = true }
+        if case .active = status {
+            if progressTimer == nil { progressTimer = Timer.common(interval: 0.25, repeats: true) { [weak self] in self?.refreshDownloads() } }
+        } else { progressTimer?.invalidate(); progressTimer = nil }
+    }
+
+    @objc private func downloadPressed() {
+        switch downloadStatus {
+        case .active:
+            let menu = NSMenu(); menu.autoenablesItems = false; downloadLines.forEach { menu.add($0, enabled: false) }
+            menu.addItem(.separator()); menu.add(L("取消所有下载"), target: self, action: #selector(cancelAllDownloads))
+            menu.popUp(positioning: nil, at: NSPoint(x: downloadButton.frame.minX, y: downloadButton.frame.maxY + 2), in: self)
+        case .finished(let url): clearDownloadNotice(); revealDownload(url)
+        case .failed: clearDownloadNotice()
+        case .idle: break
+        }
+    }
+}
+
+/// Thin ring drawn around the download arrow; empty track while the size is still unknown.
+@MainActor private final class DownloadRing: NSView {
+    var progress: Double? { didSet { if oldValue != progress { needsDisplay = true } } }
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        let c = NSPoint(x: bounds.midX, y: bounds.midY), r = min(bounds.width, bounds.height) / 2 - 1
+        let track = NSBezierPath(); track.appendArc(withCenter: c, radius: r, startAngle: 0, endAngle: 360); track.lineWidth = 1.5
+        OrielPalette.secondary.withAlphaComponent(0.3).setStroke(); track.stroke()
+        guard let progress, progress > 0 else { return }
+        let arc = NSBezierPath(); arc.appendArc(withCenter: c, radius: r, startAngle: -90, endAngle: -90 + 360 * CGFloat(min(1, progress)), clockwise: false)
+        arc.lineWidth = 1.5; arc.lineCapStyle = .round; OrielPalette.accent.setStroke(); arc.stroke()
+    }
+}
+
+/// Address-bar status glyph (lock, not-secure, bookmarked): shows a tooltip but clicks still focus the address.
+@MainActor private final class PillIcon: NSImageView {
+    override func mouseDown(with event: NSEvent) { superview?.mouseDown(with: event) }
 }
 
 @MainActor private final class AddressPill: NSView {
@@ -287,15 +419,22 @@ final class BrowserView: NSView, WKNavigationDelegate, WKUIDelegate, WKDownloadD
 }
 
 @MainActor private final class ToolbarButton: NSButton {
-    private var tracking: NSTrackingArea?, isHovered = false
-    override var isEnabled: Bool { didSet { alphaValue = isEnabled ? 1 : 0.3; if !isEnabled { isHovered = false; refreshAppearance() } } }
+    private var tracking: NSTrackingArea?, isHovered = false, isPressed = false
+    override var isEnabled: Bool { didSet { alphaValue = isEnabled ? 1 : 0.35; if !isEnabled { isHovered = false; isPressed = false; refreshAppearance() } } }
     override init(frame: NSRect) { super.init(frame: frame); wantsLayer = true; layer?.cornerRadius = 6; layer?.cornerCurve = .continuous }
     required init?(coder: NSCoder) { nil }
     override func updateTrackingAreas() { super.updateTrackingAreas(); installTracking(&tracking, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect]) }
     override func mouseEntered(with e: NSEvent) { if isEnabled { isHovered = true; refreshAppearance() } }
     override func mouseExited(with e: NSEvent) { isHovered = false; refreshAppearance() }
+    override func mouseDown(with e: NSEvent) {
+        guard isEnabled else { super.mouseDown(with: e); return }
+        isPressed = true; refreshAppearance(); super.mouseDown(with: e); isPressed = false
+        if let window { isHovered = isEnabled && bounds.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil)) }; refreshAppearance()
+    }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); refreshAppearance() }
-    func refreshAppearance() { effectiveAppearance.performAsCurrentDrawingAppearance { layer?.backgroundColor = isHovered ? ChromePalette.hover.cgColor : nil } }
+    func refreshAppearance() {
+        effectiveAppearance.performAsCurrentDrawingAppearance { layer?.backgroundColor = isPressed ? OrielPalette.pressed.cgColor : (isHovered ? OrielPalette.hover.cgColor : nil) }
+    }
 }
 
 @MainActor private final class EditingScriptHandler: NSObject, WKScriptMessageHandler {

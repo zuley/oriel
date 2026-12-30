@@ -32,7 +32,14 @@ enum BrowserAddress {
         guard isWebScheme(url), let host = url.host, !host.isEmpty else { return url.absoluteString }
         return host.lowercased().hasPrefix("www.") ? String(host.dropFirst(4)) : host
     }
-    static func isSecure(_ url: URL?) -> Bool { url?.scheme?.lowercased() == "https" }
+    enum ConnectionIndicator { case secure, insecure }
+    static func connectionIndicator(for url: URL?, hasServerTrust: Bool, hasOnlySecureContent: Bool) -> ConnectionIndicator? {
+        switch url?.scheme?.lowercased() {
+        case "http": .insecure
+        case "https" where hasServerTrust: hasOnlySecureContent ? .secure : .insecure
+        default: nil
+        }
+    }
 }
 
 enum BrowserZoom {
@@ -77,6 +84,8 @@ struct BrowserBookmark: Codable, Equatable, Identifiable {
     }
 }
 
+extension Notification.Name { static let orielBrowserBookmarksDidChange = Notification.Name("orielBrowserBookmarksDidChange") }
+
 @MainActor
 final class BrowserBookmarks {
     static let shared = BrowserBookmarks(), limit = 30
@@ -90,7 +99,10 @@ final class BrowserBookmarks {
         items.insert(BrowserBookmark(title: name.isEmpty ? (url.host ?? url.absoluteString) : name, url: url), at: 0); save(); return true
     }
     func remove(_ url: URL) { guard contains(url) else { return }; items.removeAll { $0.url == url }; save() }
-    private func save() { if let data = try? JSONEncoder().encode(items) { defaults.set(data, forKey: key) } }
+    private func save() {
+        if let data = try? JSONEncoder().encode(items) { defaults.set(data, forKey: key) }
+        NotificationCenter.default.post(name: .orielBrowserBookmarksDidChange, object: self)
+    }
 }
 
 enum BrowserPages {
@@ -118,6 +130,22 @@ enum BrowserPages {
         let retry = url.map { L(#"<a class="retry" href="%@"><span>重试</span></a>"#, escape($0.absoluteString)) } ?? ""
         return page(title: L("无法打开网页"), body: L(#"<h1>无法打开网页</h1><p>%@</p>%@"#, escape(message), retry))
     }
+    /// Own copy for the failures people actually hit; anything else keeps the system description.
+    static func failureMessage(for error: Error) -> String {
+        let e = error as NSError; guard e.domain == NSURLErrorDomain else { return e.localizedDescription }
+        switch e.code {
+        case NSURLErrorNotConnectedToInternet, NSURLErrorDataNotAllowed, NSURLErrorInternationalRoamingOff: return L("未连接到互联网，请检查网络后重试。")
+        case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed: return L("找不到该网站的服务器，请检查网址是否正确。")
+        case NSURLErrorTimedOut: return L("连接超时，网站响应过慢或暂时无法访问。")
+        case NSURLErrorCannotConnectToHost: return L("无法连接到服务器，请稍后重试。")
+        case NSURLErrorNetworkConnectionLost: return L("网络连接已中断，请重试。")
+        case NSURLErrorSecureConnectionFailed, NSURLErrorServerCertificateHasBadDate, NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasUnknownRoot,
+             NSURLErrorServerCertificateNotYetValid, NSURLErrorClientCertificateRejected, NSURLErrorClientCertificateRequired:
+            return L("无法建立安全连接，网站证书可能无效或已过期。")
+        case NSURLErrorAppTransportSecurityRequiresSecureConnection: return L("该网站不支持安全连接（HTTPS），已阻止打开。")
+        default: return e.localizedDescription
+        }
+    }
     static func escape(_ text: String) -> String {
         text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\"", with: "&quot;")
     }
@@ -141,6 +169,20 @@ enum BrowserPages {
         a.retry{display:flex;align-items:center;justify-content:center;padding:7px 8px;border-radius:6px;background:var(--oriel-field)}a.retry:hover,a.retry:active{background:var(--oriel-selection)}
         </style></head><body>\(body)</body></html>
         """
+    }
+}
+
+enum BrowserDownloadProgress {
+    /// Combined fraction of the running downloads; nil while any of them has no known size yet.
+    static func fraction(_ parts: [(completed: Int64, total: Int64)]) -> Double? {
+        guard !parts.isEmpty, parts.allSatisfy({ $0.total > 0 }) else { return nil }
+        let total = parts.reduce(Int64(0)) { $0 + $1.total }, done = parts.reduce(Int64(0)) { $0 + min(max(0, $1.completed), $1.total) }
+        return min(1, Double(done) / Double(total))
+    }
+    /// "42%" when the size is known, otherwise the bytes received so far.
+    static func label(completed: Int64, total: Int64) -> String {
+        guard total > 0 else { return ByteCountFormatter.string(fromByteCount: max(0, completed), countStyle: .file) }
+        return "\(Int((Double(min(max(0, completed), total)) / Double(total) * 100).rounded(.down)))%"
     }
 }
 

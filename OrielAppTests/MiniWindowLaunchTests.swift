@@ -1,4 +1,5 @@
 import AppKit
+import OrielTerminal
 import XCTest
 
 @MainActor
@@ -66,13 +67,84 @@ final class MiniWindowLaunchTests: XCTestCase {
         let window = try XCTUnwrap(settings.window)
         XCTAssertFalse(window.isVisible)
         XCTAssertFalse(window.isRestorable)
-        XCTAssertEqual(window.title, "Oriel · " + L("设置"))
+        XCTAssertEqual(window.title, L("Oriel 设置"))
         window.orderFrontRegardless()
         XCTAssertTrue(window.isVisible)
         window.close()
         XCTAssertFalse(window.isVisible)
         XCTAssertEqual(model.windows.map(\.id), [session.id])
         XCTAssertEqual(session.snapshot?.isVisible, true)
+    }
+
+    func testChangedForegroundJobRequiresAnotherSheetBeforeClosingTab() async throws {
+        _ = NSApplication.shared
+        let model = AppModel.shared
+        model.create()
+        defer { model.windows.forEach { $0.dispose() } }
+        let session = try XCTUnwrap(model.windows.first)
+        let panel = try XCTUnwrap(NSApp.windows.compactMap { $0 as? MiniPanel }.first { $0.currentState?.id == session.id })
+        panel.openPage(.terminal)
+        let tab = panel.selected
+        let terminal = try XCTUnwrap(tab.current?.view as? ShellTerminalView)
+        func waitFor(_ condition: () -> Bool, line: UInt = #line) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertTrue(condition(), line: line)
+        }
+        terminal.process.send(data: ArraySlice("/bin/sleep 30\n".utf8))
+        try await waitFor { terminal.hasForegroundJob }
+        let firstGroup = try XCTUnwrap(terminal.foregroundJobGroup)
+        panel.closeTab(number: tab.number)
+        let first = try XCTUnwrap(panel.attachedSheet)
+        terminal.process.send(data: [3])
+        try await waitFor { !terminal.hasForegroundJob }
+        terminal.process.send(data: ArraySlice("/bin/sleep 30\n".utf8))
+        try await waitFor { terminal.hasForegroundJob }
+        XCTAssertNotEqual(terminal.foregroundJobGroup, firstGroup)
+        panel.endSheet(first, returnCode: .alertFirstButtonReturn)
+        try await waitFor { panel.attachedSheet != nil && panel.attachedSheet !== first }
+        let second = try XCTUnwrap(panel.attachedSheet)
+        panel.endSheet(second, returnCode: .alertSecondButtonReturn)
+        try await waitFor { panel.attachedSheet == nil }
+        XCTAssertTrue(terminal.hasForegroundJob)
+        XCTAssertTrue(panel.selected === tab)
+    }
+
+    func testSettingsPickerFollowsTabAndVisibilityWhileOpen() throws {
+        _ = NSApplication.shared
+        let model = AppModel.shared
+        model.create()
+        defer { model.windows.forEach { $0.dispose() } }
+        let session = try XCTUnwrap(model.windows.first)
+        let panel = try XCTUnwrap(NSApp.windows.compactMap { $0 as? MiniPanel }.first { $0.currentState?.id == session.id })
+        let settings = AppSettingsWindow(model: model)
+        let window = try XCTUnwrap(settings.window)
+        window.orderFrontRegardless()
+        defer { window.close() }
+        let content = try XCTUnwrap(window.contentView)
+        func picker(in view: NSView) -> NSPopUpButton? {
+            if let popup = view as? NSPopUpButton, popup.itemTitles.contains(L("选择小窗")) { return popup }
+            return view.subviews.lazy.compactMap(picker).first
+        }
+        func expectTitle(_ title: String, line: UInt = #line) {
+            let deadline = Date().addingTimeInterval(1)
+            while picker(in: content)?.titleOfSelectedItem != title && Date() < deadline {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+            }
+            XCTAssertEqual(picker(in: content)?.titleOfSelectedItem, title, line: line)
+        }
+        let home = "\(session.name) — \(L("首页"))", novel = "\(session.name) — \(L("小说"))"
+        expectTitle(home)
+        panel.openPage(.novel)
+        expectTitle(novel)
+        panel.addTab()
+        expectTitle(home)
+        panel.selectTab(number: 1)
+        expectTitle(novel)
+        session.hide()
+        expectTitle(L("%@ · 已隐藏", novel))
+        session.show()
+        expectTitle(novel)
     }
 
     func testOnlyTrackingWindowListSamplesResources() throws {

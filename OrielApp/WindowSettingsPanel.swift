@@ -72,9 +72,14 @@ final class WindowSettingsController: NSViewController {
             let mat = NSVisualEffectView(frame: frame); mat.material = .menu; mat.blendingMode = .behindWindow; mat.state = .active
             mat.wantsLayer = true; mat.layer?.cornerRadius = 8; mat.layer?.masksToBounds = true; controls = mat; view = mat
         }
-        for (title, slider, y) in [(L("内容透明度"), contentSlider, 44 as CGFloat), (L("背景透明度"), backgroundSlider, 12)] {
-            let label = NSTextField(labelWithString: title); label.font = .systemFont(ofSize: 12, weight: .medium); label.textColor = OrielPalette.ink
-            label.frame = NSRect(x: 12, y: y, width: 66, height: 17); slider.frame = NSRect(x: 83, y: y - 3, width: 132, height: 23); slider.isContinuous = true
+        // Short visible labels sized to the longest one (English "Background" no longer clips); VoiceOver keeps the full name.
+        let rows = [(L("内容"), L("内容透明度"), contentSlider, 44 as CGFloat), (L("背景"), L("背景透明度"), backgroundSlider, 12)]
+        let labels = rows.map { row -> NSTextField in let l = NSTextField(labelWithString: row.0); l.font = .systemFont(ofSize: 12, weight: .medium); return l }
+        let labelWidth = min(90, max(40, ceil(labels.map(\.intrinsicContentSize.width).max() ?? 40)))
+        for ((_, title, slider, y), label) in zip(rows, labels) {
+            label.textColor = OrielPalette.ink; label.lineBreakMode = .byTruncatingTail; label.setAccessibilityElement(false)
+            label.frame = NSRect(x: 12, y: y, width: labelWidth, height: 17)
+            slider.frame = NSRect(x: 12 + labelWidth + 6, y: y - 3, width: max(60, frame.width - labelWidth - 30), height: 23); slider.isContinuous = true
             slider.target = self; slider.action = #selector(sliderChanged); slider.setAccessibilityLabel(title); slider.setAccessibilityHelp(L("向左变透明，向右变清晰"))
             controls.addSubview(label); controls.addSubview(slider)
         }

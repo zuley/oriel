@@ -13,6 +13,7 @@ final class MiniPanel: NSPanel, NSWindowDelegate, PageHost {
         var toggleAutomaticFolding: () -> Void = {}, renameWindow: () -> Void = {}
         var noteIsOpenElsewhere: (UUID) -> Bool = { _ in false }, focusNoteElsewhere: (UUID) -> Bool = { _ in false }
         var transparencyRecoveryChanged: (Bool) -> Void = { _ in }
+        var selectedTitleChanged: () -> Void = {}
     }
     enum GeometryInteraction: Equatable { case dragging, resizing }
 
@@ -26,6 +27,7 @@ final class MiniPanel: NSPanel, NSWindowDelegate, PageHost {
     private let settingsPanel = WindowSettingsPanel()
     private var settingsCloseTimer: Timer?, backgroundOpacity = 0.75, contentOpacity = 0.75
     private var emphasis: WindowGroupController.Emphasis = .normal, revealingToolbar = false
+    private var lastSelectedTitle: String?
     private var trackingMenus = Set<ObjectIdentifier>(), applyingPresentationFrame = false, expandedMinimumHeight: CGFloat = 90
     private static let slideKey = "oriel.screenEdgeSlide"
     private var slideGeneration = 0
@@ -71,7 +73,11 @@ final class MiniPanel: NSPanel, NSWindowDelegate, PageHost {
         applyTransparency(); refreshTabs(); showHome(); delegate = self
         NotificationCenter.default.addObserver(self, selector: #selector(menuBegan(_:)), name: NSMenu.didBeginTrackingNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(menuEnded(_:)), name: NSMenu.didEndTrackingNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(accessibilityDisplayChanged(_:)), name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
     }
+
+    /// Reduce Transparency / Increase Contrast changed: re-apply opacity with the accessibility floor.
+    @objc private func accessibilityDisplayChanged(_ n: Notification) { guard !isDisposed else { return }; applyTransparency() }
 
     @objc private func menuBegan(_ n: Notification) {
         if let m = n.object as? NSMenu, canManageTabs, !trackingMenus.isEmpty || frame.contains(NSEvent.mouseLocation) { trackingMenus.insert(ObjectIdentifier(m)) }
@@ -185,6 +191,7 @@ final class MiniPanel: NSPanel, NSWindowDelegate, PageHost {
         if let sheet = attachedSheet { endSheet(sheet, returnCode: .cancel) }
         NotificationCenter.default.removeObserver(self, name: NSMenu.didBeginTrackingNotification, object: nil)
         NotificationCenter.default.removeObserver(self, name: NSMenu.didEndTrackingNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.removeObserver(self, name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
         trackingMenus.removeAll(); hoveredResizeHandle?.releaseCursor(); presented = nil
         settingsPanel.performClose(nil); settingsPanel.contentViewController = nil; delegate = nil
         cancelGeometryInteraction(); hideLockRecovery(); lockRecoveryPanel?.close(); lockRecoveryPanel = nil
@@ -262,7 +269,7 @@ final class MiniPanel: NSPanel, NSWindowDelegate, PageHost {
               contentView?.layer?.animation(forKey: Self.slideKey) == nil else { hideLockRecovery(); return }
         if lockRecoveryPanel == nil { lockRecoveryPanel = LockRecoveryPanel { [weak self] in guard let self, !isDisposed, currentState?.isLocked == true, currentState?.isVisible == true else { return }; actions.unlock() } }
         guard let recovery = lockRecoveryPanel else { return }
-        recovery.collectionBehavior = collectionBehavior; positionLockRecovery(); recovery.alphaValue = alphaValue; recovery.button.restingOpacity = backgroundOpacity
+        recovery.collectionBehavior = collectionBehavior; positionLockRecovery(); recovery.alphaValue = alphaValue; recovery.button.restingOpacity = chrome.lockControlOpacity
         if recovery.parent == nil { addChildWindow(recovery, ordered: .above) }; if !recovery.isVisible { recovery.orderFrontRegardless() }
     }
     private func positionLockRecovery() { lockRecoveryPanel?.setFrame(convertToScreen(chrome.convert(MiniWindowChromeView.lockControlFrame(for: chrome.bounds.width), to: nil)), display: true) }
@@ -286,8 +293,10 @@ final class MiniPanel: NSPanel, NSWindowDelegate, PageHost {
         if emphasis == .highlighted && isVisible { orderFrontRegardless() }; synchronizeLockRecovery()
     }
     private func applyTransparency() {
-        (contentView as? PanelShadowView)?.shadowStrength = backgroundOpacity; let hi = emphasis == .highlighted
-        chrome.setContentOpacity(background: hi ? max(0.9, backgroundOpacity) : backgroundOpacity, content: hi ? max(0.9, contentOpacity) : contentOpacity, revealToolbar: revealingToolbar)
+        let hi = emphasis == .highlighted, background = OrielPalette.effectiveOpacity(backgroundOpacity), content = OrielPalette.effectiveOpacity(contentOpacity)
+        (contentView as? PanelShadowView)?.shadowStrength = background
+        chrome.setContentOpacity(background: hi ? max(0.9, background) : background, content: hi ? max(0.9, content) : content, revealToolbar: revealingToolbar)
+        lockRecoveryPanel?.button.restingOpacity = chrome.lockControlOpacity
     }
 
     func revealTransparencySettings() { revealingToolbar = true; applyTransparency(); if !settingsPanel.isVisible { showSettings(from: chrome.windowButton) } }
@@ -318,7 +327,6 @@ final class MiniPanel: NSPanel, NSWindowDelegate, PageHost {
     }
 
     private var tabs: [WindowTab] { windowTabs.tabs }
-    func confirmCanClose() -> Bool { pages.notes.confirmCanClose(documentIDs: Set(tabs.compactMap { $0.notes?.noteID })) }
     func showHome() { chrome.showHome() }
     func addTab() { if canManageTabs { activate(windowTabs.add()) } }
     func selectTab(number: Int) { if canManageTabs, let t = windowTabs.tab(number: number) { activate(t) } }
@@ -331,6 +339,12 @@ final class MiniPanel: NSPanel, NSWindowDelegate, PageHost {
     func refreshTabs() {
         guard !isDisposed else { return }; if !tabs.contains(where: { $0.notes != nil }) { noteChanges = nil }
         chrome.setTabs(tabs.map { ChromeTab(number: $0.number, title: $0.title, kind: $0.page) }, selected: selected.number)
+        let title = selected.title
+        if title != lastSelectedTitle {
+            let initial = lastSelectedTitle == nil
+            lastSelectedTitle = title
+            if !initial { actions.selectedTitleChanged() }
+        }
     }
 
     private func observeNoteTitles() {
@@ -352,25 +366,40 @@ final class MiniPanel: NSPanel, NSWindowDelegate, PageHost {
         }
         return sources
     }
-    var busyTerminalTitles: [String] { CloseGuard.busyTitles(tabs.compactMap { $0.terminal.map { CloseGuard.Terminal(title: $0.title, busy: $0.isBusy) } }) }
+    var pendingActivities: [CloseGuard.Activity] { tabs.flatMap(\.pendingActivities) }
 
-    func confirmEndingJobs(_ message: String, button: String, proceed: @escaping () -> Void) {
-        guard !isDisposed, attachedSheet == nil else { return }; makeKeyAndOrderFront(nil)
-        NSAlert.make(L("终端中有任务正在运行"), message, buttons: [button, L("取消")]).beginSheetModal(for: self) { if $0 == .alertFirstButtonReturn { proceed() } }
+    func requestClose(tab: WindowTab? = nil, approved: Set<CloseGuard.Activity.ID> = [], proceed: @escaping () -> Void) {
+        guard !isDisposed else { return }
+        if let tab { guard canManageTabs, windowTabs.tab(number: tab.number) === tab else { return } }
+        let decision = CloseGuard.decision(approved: approved, pending: {
+            tab?.pendingActivities ?? pendingActivities
+        }, saveNotes: {
+            let targets = tab.map { [$0] } ?? tabs
+            return pages.notes.confirmCanClose(documentIDs: Set(targets.compactMap { $0.notes?.noteID }))
+        })
+        switch decision {
+        case .cancel: return
+        case .allow: proceed()
+        case .confirm(let message, let ids):
+            guard attachedSheet == nil else { return }
+            if currentState?.isVisible != true || currentState?.isLocked == true { actions.recover() }
+            makeKeyAndOrderFront(nil)
+            let alert = NSAlert.make(message.title, message.message, buttons: [message.button, L("取消")], destructive: true)
+            alert.beginSheetModal(for: self) { [weak self] response in
+                guard response == .alertFirstButtonReturn else { return }
+                // AppKit still has the old sheet attached during this callback.
+                DispatchQueue.main.async { [weak self] in self?.requestClose(tab: tab, approved: ids, proceed: proceed) }
+            }
+        }
     }
 
     func closeTab(number: Int) {
-        guard canManageTabs, let tab = windowTabs.tab(number: number) else { return }
-        if let t = tab.terminal, t.isBusy, let msg = CloseGuard.message(busy: [t.title]) {
-            confirmEndingJobs(msg, button: L("结束并关闭")) { [weak self, weak tab] in if let self, let tab, canManageTabs { performCloseTab(number: tab.number) } }; return
-        }
-        performCloseTab(number: number)
+        guard let tab = windowTabs.tab(number: number) else { return }
+        requestClose(tab: tab) { [weak self] in self?.performCloseTab(number: number) }
     }
 
     private func performCloseTab(number: Int) {
-        guard canManageTabs, let tab = windowTabs.tab(number: number),
-              pages.notes.confirmCanClose(documentIDs: Set([tab.notes?.noteID].compactMap { $0 })),
-              let removal = windowTabs.remove(number: number) else { return }
+        guard canManageTabs, let removal = windowTabs.remove(number: number) else { return }
         switch removal.next {
         case .background: removal.removed.dispose(); refreshTabs()
         case .selectNext(let next), .replacedWithHome(let next): makeFirstResponder(nil); presented = nil; removal.removed.dispose(); activate(next)
@@ -445,7 +474,16 @@ final class MiniPanel: NSPanel, NSWindowDelegate, PageHost {
     }
 }
 
-private extension WindowTab { var notes: NotesPage? { pages[.notes] as? NotesPage }; var terminal: TerminalPage? { pages[.terminal] as? TerminalPage } }
+private extension WindowTab {
+    var notes: NotesPage? { pages[.notes] as? NotesPage }; var terminal: TerminalPage? { pages[.terminal] as? TerminalPage }
+    var pendingActivities: [CloseGuard.Activity] {
+        var items = (pages[.browser] as? BrowserPage)?.browser.activeDownloads ?? []
+        if let terminal, let group = terminal.foregroundJobGroup {
+            items.append(.init(id: .terminal(group), title: terminal.title))
+        }
+        return items
+    }
+}
 
 @MainActor
 private final class LockRecoveryPanel: NSPanel {

@@ -11,7 +11,11 @@ struct NovelView: View {
     @AppStorage("novel.font.size") private var fontSize = 13
     @State private var query = ""
     @State private var removing: ShelfBook?
-    private static let tints = [OrielPalette.tint, Color(red: 0.52, green: 0.34, blue: 0.32), Color(red: 0.37, green: 0.4, blue: 0.54), Color(red: 0.52, green: 0.42, blue: 0.24)]
+    @State private var dropTargeted = false
+    /// Decorative spine colours (terracotta, slate, sage, sand, plum, teal): mid tones that read on both light and dark canvases.
+    private static let tints: [Color] = [0xB57A6E, 0x7C8AA5, 0x7E9A84, 0xB59C6E, 0xA07A98, 0x6E9EA0].map {
+        Color(red: Double(($0 >> 16) & 0xff) / 255, green: Double(($0 >> 8) & 0xff) / 255, blue: Double($0 & 0xff) / 255)
+    }
 
     var body: some View {
         GeometryReader { g in
@@ -67,16 +71,17 @@ struct NovelView: View {
             if library.books.isEmpty {
                 ScrollView { orielEmptyBox("books.vertical", L("书架还是空的"), detail: L("把 TXT 或 EPUB 拖进来，或手动导入"), actionTitle: L("导入本地书")) { chooseFile(nil) } }
             } else {
-                if library.books.count > 5 || !query.isEmpty { NovelSearchBar(placeholder: L("搜书名或作者"), text: $query).padding(.horizontal, 6).padding(.bottom, 4) }
+                if library.books.count > 5 || !query.isEmpty { OrielSearchBar(placeholder: L("搜书名或作者"), text: $query).padding(.horizontal, 6).padding(.bottom, 4) }
                 ScrollView {
                     LazyVStack(spacing: 1) {
                         let books = library.recent.filter { filter.matches($0.title + ($0.author ?? "")) }
                         ForEach(books) { bookRow($0, tight: tight) }
-                        if books.isEmpty { Text(L("没有匹配的书")).font(.system(size: 10)).foregroundStyle(OrielPalette.mutedText).padding(8) }
+                        if books.isEmpty { orielEmptyBox("magnifyingglass", L("没有匹配的书"), actionTitle: L("清除搜索")) { query = "" } }
                     }.padding(.horizontal, 3).padding(.bottom, 4)
                 }
             }
-        }.dropDestination(for: URL.self) { urls, _ in guard !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }; session.openFiles(urls); return true }
+        }.dropDestination(for: URL.self) { urls, _ in guard !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }; session.openFiles(urls); return true } isTargeted: { dropTargeted = $0 }
+            .overlay { if dropTargeted { RoundedRectangle(cornerRadius: 8).strokeBorder(OrielPalette.tint, style: StrokeStyle(lineWidth: 1.5, dash: [3, 2])).padding(4).allowsHitTesting(false) } }
     }
 
     private func bookRow(_ book: ShelfBook, tight: Bool) -> some View {
@@ -84,7 +89,7 @@ struct NovelView: View {
         let tint = Self.tints[book.id.utf8.reduce(0) { $0 + Int($1) } % Self.tints.count]
         return Button { session.open(book) } label: {
             HStack(spacing: 7) {
-                Capsule().fill(tint.opacity(0.5)).frame(width: 3, height: 17).accessibilityHidden(true)
+                Capsule().fill(tint).frame(width: 3, height: 17).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 1) { Text(book.title).font(.system(size: 12.5, weight: .medium)).lineLimit(1); Text(detail).font(.system(size: 9.5)).lineLimit(1).foregroundStyle(OrielPalette.mutedText) }
                 Spacer(minLength: 0); if !tight { Image(systemName: "chevron.right").font(.system(size: 9, weight: .medium)).foregroundStyle(OrielPalette.mutedText.opacity(0.55)) }
             }.padding(.horizontal, 7).padding(.vertical, 5).modifier(RowHighlight())
@@ -101,7 +106,7 @@ struct NovelView: View {
         if let book = session.book, session.chapters.indices.contains(session.chapter) {
             let index = session.chapter, pocket = size.height < 68, compact = size.height < 90 || size.width < 155
             let page = NovelPageView(bookID: book.id, chapter: session.chapters[index], index: index, offset: session.offset,
-                                     highlight: session.highlight, simplified: simplified, fontSize: min(CGFloat(fontSize), max(10, (size.height - 3) * 0.64)),
+                                     highlight: session.highlight, simplified: simplified, fontSize: min(CGFloat(fontSize), max(10, (size.height - 3) * 0.64)), accessibilityText: L("小说正文"),
                                      onPosition: { session.saveOffset($0, bookID: book.id, index: index) }, onTurn: { session.turn(to: index + $0) }, onPreviousChapterEnd: { session.jump(to: index - 1, offset: .max) })
             if !pocket {
                 HStack(spacing: 1) {
@@ -161,7 +166,7 @@ struct NovelView: View {
                 let marks = library.places.marks(for: book.id)
                 ScrollView {
                     LazyVStack(spacing: 1) {
-                        if marks.isEmpty { Button(L("添加当前位置")) { session.markHere() }.foregroundStyle(OrielPalette.tint).padding(10) }
+                        if marks.isEmpty { orielEmptyBox("bookmark", L("还没有书签"), actionTitle: L("添加当前位置")) { session.markHere() } }
                         ForEach(marks) { m in
                             HStack(spacing: 2) {
                                 Button { session.jump(to: m.chapter, offset: m.offset) } label: {
@@ -181,7 +186,7 @@ struct NovelView: View {
         let filter = NovelQuery(query)
         return VStack(spacing: 0) {
             header(L("目录"), back: true) { EmptyView() }
-            if session.chapters.count > 8 { NovelSearchBar(placeholder: L("查找章节"), text: $query).padding(.horizontal, 6).padding(.bottom, 4) }
+            if session.chapters.count > 8 { OrielSearchBar(placeholder: L("查找章节"), text: $query).padding(.horizontal, 6).padding(.bottom, 4) }
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 1) {
@@ -194,7 +199,7 @@ struct NovelView: View {
                                 }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8).padding(.vertical, 5).modifier(RowHighlight())
                             }.id(i)
                         }
-                        if indices.isEmpty { Text(L("没有匹配的章节")).font(.system(size: 10)).foregroundStyle(OrielPalette.mutedText).padding(8) }
+                        if indices.isEmpty { orielEmptyBox("magnifyingglass", L("没有匹配的章节"), actionTitle: L("清除搜索")) { query = "" } }
                     }.padding(.horizontal, 3).padding(.bottom, 4)
                 }.onAppear { proxy.scrollTo(session.chapter, anchor: .center) }
             }
@@ -212,28 +217,6 @@ private struct NovelExcerpt: View {
     }
 }
 
-private struct NovelSearchBar<Trailing: View>: View {
-    @ObservedObject private var l10n = Localization.shared
-    let placeholder: String, autofocus: Bool, showsClear: Bool
-    @Binding var text: String
-    @ViewBuilder var trailing: () -> Trailing
-    @FocusState private var focused: Bool
-    init(placeholder: String, text: Binding<String>, autofocus: Bool = false, showsClear: Bool = true, @ViewBuilder trailing: @escaping () -> Trailing = { EmptyView() }) {
-        self.placeholder = placeholder; _text = text; self.autofocus = autofocus; self.showsClear = showsClear; self.trailing = trailing
-    }
-    var body: some View {
-        HStack(spacing: 5) {
-            Image(systemName: "magnifyingglass").font(.system(size: 9, weight: .medium)).foregroundStyle(OrielPalette.mutedText)
-            TextField(placeholder, text: $text).textFieldStyle(.plain).font(.system(size: 11)).focused($focused); trailing()
-            if !text.isEmpty && showsClear {
-                Button { text = ""; focused = true } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 10)).foregroundStyle(OrielPalette.mutedText).frame(width: 20, height: 20).contentShape(Rectangle()) }
-                    .accessibilityLabel(L("清除搜索"))
-            }
-        }.padding(.horizontal, 7).frame(height: 23).background(Color(nsColor: OrielPalette.field), in: RoundedRectangle(cornerRadius: 7))
-            .onAppear { if autofocus { focused = true } }
-    }
-}
-
 private struct NovelLookupView: View {
     @ObservedObject private var l10n = Localization.shared
     @ObservedObject var session: NovelSession
@@ -246,7 +229,7 @@ private struct NovelLookupView: View {
         VStack(spacing: 0) {
             HStack(spacing: 2) {
                 orielIconButton("chevron.left", L("返回正文")) { session.section = .reading }
-                NovelSearchBar(placeholder: L("查找正文"), text: $query, autofocus: true, showsClear: !pocket || query.isEmpty) {
+                OrielSearchBar(placeholder: L("查找正文"), text: $query, autofocus: true, showsClear: !pocket || query.isEmpty, trailing: {
                     if pocket && !query.isEmpty {
                         Menu {
                             if matches.hits.isEmpty { Text(searching ? L("正在查找…") : L("没有匹配")) }
@@ -254,7 +237,7 @@ private struct NovelLookupView: View {
                         } label: { Image(systemName: "list.bullet").font(.system(size: 10)) }
                             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel(L("搜索结果"))
                     }
-                }
+                })
             }.padding(.leading, 2).padding(.trailing, 6).padding(.vertical, 3)
             if !pocket {
                 ScrollView {

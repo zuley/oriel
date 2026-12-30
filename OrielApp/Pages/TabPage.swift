@@ -82,14 +82,15 @@ final class TerminalPage: TabPage {
     private weak var host: PageHost?
     var view: NSView { terminal }
     var title: String { terminal.workingDirectoryName ?? L("终端") }
-    var isBusy: Bool { terminal.hasForegroundJob }
+    var foregroundJobGroup: pid_t? { terminal.foregroundJobGroup }
     var isFinished: Bool { !terminal.isRunning }
     var shellPID: pid_t { terminal.shellPID }
     init(host: PageHost, frame: NSRect) { self.host = host; terminal = ShellTerminalView(frame: frame) }
     func didOpen() {
         terminal.onTitleChange = { [weak self] in guard let self else { return }; host?.pageTitleChanged(self) }
         terminal.onExit = { [weak self] in guard let self else { return }; terminal.removeFromSuperview(); host?.pageFinished(self) }
-        if !terminal.launchShell() { terminal.feed(text: L("无法启动 Shell。返回首页后可重试。")) }
+        if !terminal.launchShell() { terminal.feed(text: "\u{1b}[33m" + L("无法启动 Shell。返回首页后可重试。") + "\u{1b}[0m\r\n") }
+        terminal.setAccessibilityLabel(L("终端"))
     }
     func didActivate() { terminal.nativeBackgroundColor = OrielPalette.terminal; terminal.nativeForegroundColor = OrielPalette.terminalInk; host?.hostWindow.makeFirstResponder(terminal) }
     func hasEditingFocus(_ responder: NSResponder) -> Bool { responder === terminal }
@@ -132,14 +133,14 @@ final class StocksPage: TabPage {
     let kind = PageKind.stocks, view: NSView
     var title: String { L("自选股") }
     private weak var host: PageHost?
-    private let watchlist: StockWatchlist, chart = StockChartHover(), visibilityOwner = UUID().uuidString
+    private let watchlist: StockWatchlist, chart = StockChartHover(), commands = StocksCommands(), visibilityOwner = UUID().uuidString
 
     init(host: PageHost, watchlist: StockWatchlist) {
         self.host = host; self.watchlist = watchlist; let chart = self.chart; weak var page: StocksPage?
-        view = pageHostingView(StocksView(list: watchlist) { [weak host] symbol, inside in
+        view = pageHostingView(StocksView(list: watchlist, commands: commands, onStockHover: { [weak host] symbol, inside in
             guard let host, let page, host.isPresenting(page) else { return }
             if !inside { chart.exit(symbol.id) } else if host.canManageTabs && !host.isGeometryInteracting { chart.enter(symbol, quote: watchlist.quotes[symbol.id], parent: host.hostWindow) }
-        }); page = self
+        })); page = self
     }
     func didActivate() { windowVisibilityChanged(host?.hostWindow.isVisible == true) }
     func willDeactivate() { chart.dismiss(); watchlist.setVisible(false, owner: visibilityOwner) }
@@ -148,6 +149,15 @@ final class StocksPage: TabPage {
     func dismissPopovers() { chart.dismiss() }
     func hasEditingFocus(_ responder: NSResponder) -> Bool { responder is NSTextInputClient }
     var keepsWindowVisible: Bool { chart.containsPointer }
+    /// ⌘F focuses the search field, ⌘R refreshes quotes (or re-runs a failed search while one is typed).
+    func handleKeyEquivalent(_ key: String?, modifiers: NSEvent.ModifierFlags, event: NSEvent) -> Bool {
+        guard modifiers == .command else { return false }
+        switch key {
+        case "f": chart.dismiss(); commands.requestFocusSearch(); return true
+        case "r": commands.requestRefresh(); return true
+        default: return false
+        }
+    }
     func dispose() { chart.dismiss(); watchlist.setVisible(false, owner: visibilityOwner); view.removeFromSuperview() }
 }
 

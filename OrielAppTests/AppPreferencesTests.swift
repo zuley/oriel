@@ -56,8 +56,8 @@ final class AppPreferencesTests: XCTestCase {
         for preset in WindowPreset.all {
             XCTAssertTrue((120...900).contains(preset.width), "\(preset.title) 宽度越界")
             XCTAssertTrue((90...1200).contains(preset.height), "\(preset.title) 高度越界")
-            XCTAssertTrue((0...1).contains(preset.backgroundOpacity), "\(preset.title) 背景透明度越界")
-            XCTAssertTrue((0...1).contains(preset.contentOpacity), "\(preset.title) 内容透明度越界")
+            XCTAssertTrue(AppPreferences.opacityRange.contains(preset.backgroundOpacity), "\(preset.title) 背景透明度越界")
+            XCTAssertTrue(AppPreferences.opacityRange.contains(preset.contentOpacity), "\(preset.title) 内容透明度越界")
         }
     }
 
@@ -131,8 +131,31 @@ final class AppPreferencesTests: XCTestCase {
         XCTAssertEqual(restored.appearance, .dark)
         XCTAssertEqual(restored.stockColorScheme, .greenUp)
 
+        restored.width = 500
         restored.reset()
-        XCTAssertEqual(restored.appearance, .system)
-        XCTAssertEqual(restored.stockColorScheme, .redUp)
+        XCTAssertEqual(restored.width, 280, "Reset restores the new-window size.")
+        XCTAssertEqual(restored.appearance, .dark, "Reset only owns size and opacity; appearance is kept.")
+        XCTAssertEqual(restored.stockColorScheme, .greenUp, "Reset only owns size and opacity; quote colours are kept.")
+        let reloaded = AppPreferences(defaults: store)
+        XCTAssertEqual(reloaded.appearance, .dark)
+        XCTAssertEqual(reloaded.stockColorScheme, .greenUp)
+    }
+
+    func testOpacityNeverDropsBelowTenPercent() throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        store.set(0, forKey: "window.defaults.background")
+        store.set(0.02, forKey: "window.defaults.content")
+        let settings = AppPreferences(defaults: store)
+        XCTAssertEqual(settings.backgroundOpacity, 0.1)
+        XCTAssertEqual(settings.contentOpacity, 0.1)
+        settings.backgroundOpacity = 0
+        settings.contentOpacity = 0.05
+        XCTAssertEqual(settings.backgroundOpacity, 0.1)
+        XCTAssertEqual(settings.contentOpacity, 0.1)
+        settings.contentOpacity = 0.4
+        XCTAssertEqual(settings.contentOpacity, 0.4)
+        XCTAssertEqual(AppPreferences.opacityRange, 0.1...1)
     }
 }

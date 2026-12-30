@@ -14,7 +14,14 @@ enum StockColorScheme: String, CaseIterable, Identifiable {
     case redUp = "红涨绿跌", greenUp = "绿涨红跌"
     var id: String { rawValue }
     var isRedUp: Bool { self == .redUp }
-    static let riseRed = Color(red: 0.88, green: 0.24, blue: 0.26), fallGreen = Color(red: 0.08, green: 0.62, blue: 0.34)
+    /// Appearance-aware rise / fall inks. Light: ≥ 4.5:1 on #FEFEFE and #F1F1F1; dark: ≥ 4.5:1 on #1E1E1E and the #323232 field.
+    static let riseRed = Color(nsColor: ink(light: 0xC9303A, dark: 0xFF6B6B)), fallGreen = Color(nsColor: ink(light: 0x0A7D44, dark: 0x34C77B))
+    private static func ink(light: UInt32, dark: UInt32) -> NSColor {
+        NSColor(name: nil) { appearance in
+            let hex = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+            return NSColor(srgbRed: CGFloat((hex >> 16) & 0xff) / 255, green: CGFloat((hex >> 8) & 0xff) / 255, blue: CGFloat(hex & 0xff) / 255, alpha: 1)
+        }
+    }
     var up: Color { isRedUp ? Self.riseRed : Self.fallGreen }
     var down: Color { isRedUp ? Self.fallGreen : Self.riseRed }
 }
@@ -109,15 +116,33 @@ enum TencentMarket {
 
 @MainActor
 final class StockWatchlist: ObservableObject {
-    enum Status: String {
-        case delayed = "行情可能延时", partial = "部分行情缺失", refreshFailed = "刷新失败 · 显示上次报价", loadFailed = "行情加载失败，请刷新"
-        var text: String { L(rawValue) }
+    /// `idle` until the first request settles; `delayed` is the normal success state (free quotes may lag).
+    enum Status {
+        case idle, delayed, partial, refreshFailed, loadFailed
+        var text: String {
+            switch self {
+            case .idle: ""
+            case .delayed: L("行情可能延时")
+            case .partial: L("部分行情缺失")
+            case .refreshFailed: L("刷新失败 · 显示上次报价")
+            case .loadFailed: L("行情加载失败")
+            }
+        }
+        var isFailure: Bool { self == .refreshFailed || self == .loadFailed }
     }
     @Published private(set) var symbols: [StockSymbol]
     @Published private(set) var quotes: [String: StockQuote] = [:]
-    @Published private(set) var status: Status = .delayed
+    @Published private(set) var status: Status = .idle
     @Published private(set) var loading = false
+    /// Wall-clock time of the last successful quote fetch; survives later failures so the footer can say how old the prices are.
+    @Published private(set) var lastUpdated: Date?
     var statusText: String { status.text }
+    /// "Updated HH:mm:ss" for the footer, nil before the first success.
+    var updatedText: String? { lastUpdated.map { L("更新于 %@", Self.clockText($0)) } }
+    nonisolated static func clockText(_ date: Date, calendar: Calendar = .current) -> String {
+        let c = calendar.dateComponents([.hour, .minute, .second], from: date)
+        return String(format: "%02d:%02d:%02d", c.hour ?? 0, c.minute ?? 0, c.second ?? 0)
+    }
     private let defaults: UserDefaults, fetchQuotes: @Sendable ([StockSymbol]) async throws -> [String: StockQuote], key = "watchlist.symbols.v1"
     private var visibilityOwners = Set<String>(), ticker: Task<Void, Never>?, request: Task<Void, Never>?, lastQuoteUpdate: ContinuousClock.Instant?
     private static let interval: Duration = .seconds(30)
@@ -157,7 +182,7 @@ final class StockWatchlist: ObservableObject {
         request = Task { [weak self, items, fetchQuotes] in
             do {
                 let res = try await fetchQuotes(items); try Task.checkCancellation()
-                self?.quotes = res; self?.lastQuoteUpdate = .now; self?.status = res.count < items.count ? .partial : .delayed
+                self?.quotes = res; self?.lastQuoteUpdate = .now; self?.lastUpdated = Date(); self?.status = res.count < items.count ? .partial : .delayed
             } catch { guard !Task.isCancelled else { return }; self?.status = self?.quotes.isEmpty == false ? .refreshFailed : .loadFailed }
             self?.loading = false
         }
@@ -242,7 +267,7 @@ private struct StockChartView: View {
                 switch chart.series {
                 case .daily(let c): daily(c)
                 case .intraday(let s): intraday(s)
-                case nil: if chart.failed { Button { chart.load(chart.period) } label: { Image(systemName: "arrow.clockwise") }.buttonStyle(.plain).accessibilityLabel(L("重试")) } else { ProgressView().controlSize(.small) }
+                case nil: if chart.failed { orielIconButton("arrow.clockwise", L("重试")) { chart.load(chart.period) } } else { ProgressView().controlSize(.small) }
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }.padding(7).foregroundStyle(OrielPalette.text).tint(OrielPalette.tint).background(Color(nsColor: OrielPalette.surface), in: RoundedRectangle(cornerRadius: 8))
@@ -257,7 +282,7 @@ private struct StockChartView: View {
             let line = Path { path in for (i, p) in pts.enumerated() { last = CGPoint(x: 1 + CGFloat(tm(p.minute) - start) / CGFloat(max(1, end - start)) * (size.width - 2), y: y(p.price)); if i == 0 { path.move(to: last) } else { path.addLine(to: last) } } }
             ctx.stroke(line, with: .color(OrielPalette.tint), lineWidth: 1.2)
             if pts.count == 1 { ctx.fill(Path(ellipseIn: CGRect(x: last.x - 1, y: last.y - 1, width: 2, height: 2)), with: .color(OrielPalette.tint)) }
-        }.accessibilityLabel(symbol.name + L("分时走势"))
+        }.accessibilityLabel(L("%@ 分时走势", symbol.name))
     }
     private func daily(_ candles: [DailyCandle]) -> some View {
         priceChart(low: candles.map(\.low).min() ?? 0, high: candles.map(\.high).max() ?? 0, reference: nil) { ctx, size, y in
@@ -267,7 +292,7 @@ private struct StockChartView: View {
                 ctx.stroke(Path { $0.move(to: .init(x: x, y: y(bar.high))); $0.addLine(to: .init(x: x, y: y(bar.low))) }, with: .color(color), lineWidth: 1)
                 ctx.fill(Path(CGRect(x: x - w / 2, y: min(y(bar.open), y(bar.close)), width: w, height: max(1, abs(y(bar.open) - y(bar.close))))), with: .color(color))
             }
-        }.accessibilityLabel(symbol.name + L("日 K 线"))
+        }.accessibilityLabel(L("%@ 日 K 线", symbol.name))
     }
     private func priceChart(low: Double, high: Double, reference: Double?, draw: @escaping (GraphicsContext, CGSize, (Double) -> CGFloat) -> Void) -> some View {
         let radius = reference.map { max(abs(high - $0), abs(low - $0)) } ?? 0, bottom = reference.map { max(0, $0 - radius) } ?? low, top = reference.map { $0 + radius } ?? high, span = top - bottom

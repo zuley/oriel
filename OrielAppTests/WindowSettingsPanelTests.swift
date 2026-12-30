@@ -35,7 +35,8 @@ final class WindowSettingsPanelTests: XCTestCase {
         let content = try controls(in: controller.view)
         XCTAssertEqual(content.subviews.compactMap { $0 as? NSSlider }.count, 2)
         XCTAssertEqual(content.subviews.compactMap { $0 as? NSTextField }.map(\.stringValue),
-                       [L("内容透明度"), L("背景透明度")])
+                       [L("内容"), L("背景")])
+        XCTAssertEqual(content.subviews.compactMap { $0 as? NSSlider }.map { $0.accessibilityLabel() }, [L("内容透明度"), L("背景透明度")])
     }
 
     func testShowingAndReopeningPanelPreserveMaterialAndDismissal() throws {

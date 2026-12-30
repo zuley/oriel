@@ -11,7 +11,7 @@ final class MiniWindowSession: ObservableObject, Identifiable {
     @Published private(set) var needsTransparencyRecovery = false
     @Published private(set) var appearsOnAllSpaces = false
     private let group: WindowGroupController, preferences: AppPreferences
-    private let onClose: (UUID) -> Void, onStateChange: () -> Void, onNameChange: () -> Void
+    private let onClose: (UUID) -> Void, onStateChange: () -> Void, onLabelChange: () -> Void
     private var panel: MiniPanel?, sampler: Timer?, pendingMotionSample: Timer?
     private var localMotionMonitor: Any?, globalMotionMonitor: Any?, sampledWindowID: UUID?, usesDefaultName = true
     private nonisolated(unsafe) var languageObserver: NSObjectProtocol?
@@ -19,9 +19,9 @@ final class MiniWindowSession: ObservableObject, Identifiable {
     init(number: Int, frame: CGRect, group: WindowGroupController, library: NovelLibrary, watchlist: StockWatchlist,
          preferences: AppPreferences, notes: NotesWorkspace = .shared,
          noteIsOpenElsewhere: @escaping (UUID, UUID) -> Bool, focusNoteElsewhere: @escaping (UUID, UUID) -> Bool,
-         onStateChange: @escaping () -> Void, onNameChange: @escaping () -> Void, onClose: @escaping (UUID) -> Void) {
+         onStateChange: @escaping () -> Void, onLabelChange: @escaping () -> Void, onClose: @escaping (UUID) -> Void) {
         self.number = number; name = L("小窗"); self.group = group; self.preferences = preferences
-        self.onClose = onClose; self.onStateChange = onStateChange; self.onNameChange = onNameChange
+        self.onClose = onClose; self.onStateChange = onStateChange; self.onLabelChange = onLabelChange
         let id = group.create(frame: frame); self.id = id
         panel = MiniPanel(frame: frame, library: library, watchlist: watchlist, preferences: preferences, notes: notes, actions: .init(
             toggleLock: { [weak self] in guard let self else { return }; setLocked(!(snapshot?.isLocked ?? false)) },
@@ -34,7 +34,8 @@ final class MiniWindowSession: ObservableObject, Identifiable {
             toggleAutomaticFolding: { [weak self] in guard let self else { return }; setAutomaticFolding(!(snapshot?.automaticFolding ?? false)) },
             renameWindow: { [weak self] in self?.requestRename() },
             noteIsOpenElsewhere: { noteIsOpenElsewhere($0, id) }, focusNoteElsewhere: { focusNoteElsewhere($0, id) },
-            transparencyRecoveryChanged: { [weak self] needed in if let self, snapshot != nil { needsTransparencyRecovery = needed } }))
+            transparencyRecoveryChanged: { [weak self] needed in if let self, snapshot != nil { needsTransparencyRecovery = needed } },
+            selectedTitleChanged: onLabelChange))
         panel?.setWindowName(name); needsTransparencyRecovery = max(preferences.backgroundOpacity, preferences.contentOpacity) <= 0.05
         if let panel { group.send(.frame(panel.bodyFrame), to: id) }; synchronize()
         languageObserver = NotificationCenter.default.addObserver(forName: .orielLanguageDidChange, object: nil, queue: .main) { [weak self] _ in
@@ -46,7 +47,7 @@ final class MiniWindowSession: ObservableObject, Identifiable {
         let name = text.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
         return !name.isEmpty && name.count <= 32 ? name : nil
     }
-    func rename(_ text: String) { guard panel != nil, let name = Self.validatedName(text), name != self.name else { return }; self.name = name; usesDefaultName = false; panel?.setWindowName(name); onNameChange() }
+    func rename(_ text: String) { guard panel != nil, let name = Self.validatedName(text), name != self.name else { return }; self.name = name; usesDefaultName = false; panel?.setWindowName(name); onLabelChange() }
 
     func requestRename() {
         guard let panel, snapshot?.isVisible == true, snapshot?.isLocked == false, panel.attachedSheet == nil else { return }
@@ -59,13 +60,13 @@ final class MiniWindowSession: ObservableObject, Identifiable {
         field.selectText(nil)
     }
 
-    func applyDefaults(_ preferences: AppPreferences) { panel?.applyDefaults(preferences) }
+    func applyDefaults() { panel?.applyDefaults(preferences) }
     func setEmphasis(_ emphasis: WindowGroupController.Emphasis) { panel?.setEmphasis(emphasis) }
     var resourceSources: WindowResourceSources { panel?.resourceSources ?? .init() }
     func containsNote(_ id: UUID) -> Bool { panel?.containsNote(id) ?? false }
     func revealNote(_ id: UUID) { if containsNote(id) { recover(); panel?.revealNote(id) } }
     func revealUnsavedNote() { recover(); panel?.revealUnsavedNote() }
-    var busyTerminalTitles: [String] { panel?.busyTerminalTitles ?? [] }
+    var pendingActivities: [CloseGuard.Activity] { panel?.pendingActivities ?? [] }
     private func windowFrameChanged(_ frame: CGRect, for id: UUID) { guard panel != nil, group.snapshot(for: id) != nil else { return }; updateScreen(); group.send(.frame(frame), to: id); synchronize() }
     private func geometryInteractionChanged(_ interaction: MiniPanel.GeometryInteraction?, for id: UUID) {
         guard let panel, group.snapshot(for: id) != nil else { return }
@@ -86,7 +87,8 @@ final class MiniWindowSession: ObservableObject, Identifiable {
     func recover() { panel?.cancelGeometryInteraction(); group.send(.recover, to: id); synchronize() }
     func findWindow() { recover(); panel?.revealTransparencySettings() }
     func hide() { group.send(.hide, to: id); synchronize() }
-    func resetToDefaults() { recover(); setAppearsOnAllSpaces(false); applyDefaults(preferences); if needsTransparencyRecovery { panel?.revealTransparencySettings() }; panel?.orderFrontRegardless() }
+    /// Read-only title of the selected tab, used to tell same-named windows apart in Settings.
+    var currentTabTitle: String? { panel?.selected.title }
 
     var menuTitle: String { snapshot?.isVisible == false ? L("%@ · 已隐藏", name) : name }
     var isVisibleOnActiveSpace: Bool { snapshot?.isVisible == true && panel?.isOnActiveSpace == true }
@@ -101,14 +103,7 @@ final class MiniWindowSession: ObservableObject, Identifiable {
         panel.orderFrontRegardless()
     }
 
-    func close(endingJobs: Bool = false) {
-        guard snapshot != nil, let panel else { return }
-        if !endingJobs, let msg = CloseGuard.message(busy: panel.busyTerminalTitles) {
-            if snapshot?.isVisible != true || snapshot?.isLocked == true { recover() }
-            panel.confirmEndingJobs(msg, button: L("结束并关闭")) { [weak self] in self?.close(endingJobs: true) }; return
-        }
-        if panel.confirmCanClose() { dispose() }
-    }
+    func close() { panel?.requestClose { [weak self] in self?.dispose() } }
     deinit { if let languageObserver { NotificationCenter.default.removeObserver(languageObserver) } }
     func dispose() {
         if let languageObserver { NotificationCenter.default.removeObserver(languageObserver); self.languageObserver = nil }
@@ -119,7 +114,9 @@ final class MiniWindowSession: ObservableObject, Identifiable {
     private func synchronize() {
         let current = group.snapshot(for: id)
         if snapshot != current {
+            let visibilityChanged = snapshot != nil && current != nil && snapshot?.isVisible != current?.isVisible
             if let current { panel?.apply(current) }; snapshot = current; onStateChange()
+            if visibilityChanged { onLabelChange() }
         }
         guard let current, current.automaticHiding || current.automaticFolding else { stopSampling(); return }
         guard sampledWindowID != current.id else { return }; stopSampling(); let id = current.id; sampledWindowID = id

@@ -38,9 +38,9 @@ final class MiniWindowChromeView: NSView {
         tabStrip = WindowTabStrip(select: actions.selectTab, close: actions.closeTab, add: actions.addTab, move: actions.moveTab)
         dragAction = actions.drag; closeTabAction = actions.closeTab
         closeButton = ChromeButton(symbol: .close, label: L("关闭小窗")) { _ in actions.close() }
-        hideButton = ChromeButton(symbol: .minus, label: L("收起到菜单栏")) { _ in actions.hide() }
+        hideButton = ChromeButton(symbol: .minus, label: L("隐藏小窗")) { _ in actions.hide() }
         addTabButton = ChromeButton(symbol: .add, label: L("新建页签")) { _ in actions.addTab() }
-        foldButton = ChromeButton(symbol: .fold, label: L("收起为横条")) { _ in actions.toggleFolding() }
+        foldButton = ChromeButton(symbol: .fold, label: L("开启悬停展开")) { _ in actions.toggleFolding() }
         edgeRevealButton = ChromeButton(symbol: .eye, label: L("边缘唤醒")) { _ in actions.toggleAutomaticHiding() }
         spacesButton = ChromeButton(symbol: .spaces, label: L("在所有桌面显示")) { _ in actions.toggleAllSpaces() }
         windowButton = ChromeButton(symbol: .settings, label: L("窗口设置"), action: actions.windowSettings)
@@ -145,6 +145,8 @@ final class MiniWindowChromeView: NSView {
         layoutSubtreeIfNeeded(); view.frame = surfaceHost.bounds.insetBy(dx: inset, dy: inset); view.autoresizingMask = [.width, .height]
         if view.superview !== surfaceHost { surfaceHost.subviews = [view] }
     }
+    /// The interactive unlock control in the child panel replaces this toolbar button while locked.
+    var lockControlOpacity: CGFloat { lockButton.restingOpacity }
     func setContentOpacity(background: CGFloat, content: CGFloat, revealToolbar: Bool = false) {
         if self.content.alphaValue != content || surfaceHost.alphaValue != content { cancelContentTransition() }
         currentBackgroundOpacity = background; tabStrip.alphaValue = background; let tb = revealToolbar ? 1 : background
@@ -166,7 +168,7 @@ final class MiniWindowChromeView: NSView {
         toolbarButtons.forEach { $0.isEnabled = !isLocked }
         edgeRevealButton.setActive(automaticHiding, label: automaticHiding ? L("关闭边缘唤醒") : L("开启边缘唤醒"))
         edgeRevealButton.setAccessibilityValue(automaticHiding ? L("边缘唤醒已开启") : L("边缘唤醒已关闭"))
-        foldButton.setActive(automaticFolding, label: automaticFolding ? L("保持展开") : L("收起为横条"))
+        foldButton.setActive(automaticFolding, label: automaticFolding ? L("关闭悬停展开") : L("开启悬停展开"))
         windowButton.setHint(L("透明度设置")); lockButton.setActive(isLocked, label: isLocked ? L("解除锁定穿透") : L("锁定穿透"))
         if changed { needsLayout = true }
     }
@@ -175,7 +177,7 @@ final class MiniWindowChromeView: NSView {
         spacesButton.setActive(enabled, label: enabled ? L("仅在当前桌面显示") : L("在所有桌面显示")); spacesButton.setAccessibilityValue(enabled ? L("所有桌面") : L("当前桌面"))
     }
     func relocalize() {
-        let keys = ["关闭小窗", "收起到菜单栏", "新建页签", "收起为横条", "边缘唤醒", "在所有桌面显示", "窗口设置", "锁定穿透", "更多窗口操作"]
+        let keys = ["关闭小窗", "隐藏小窗", "新建页签", "开启悬停展开", "边缘唤醒", "在所有桌面显示", "窗口设置", "锁定穿透", "更多窗口操作"]
         for (b, k) in zip(toolbarButtons, keys) { b.setHint(L(k)); b.setAccessibilityLabel(L(k)) }
         windowName.setAccessibilityLabel(L("窗口名称")); update(isLocked: isLocked, automaticHiding: automaticHiding, automaticFolding: automaticFolding); setAppearsOnAllSpaces(appearsOnAllSpaces)
         overflowButton.setActive(controlsExpanded, label: controlsExpanded ? L("收起窗口操作") : L("更多窗口操作")); tabStrip.relocalize(); home.relocalize()
@@ -280,7 +282,7 @@ final class MiniWindowChromeView: NSView {
         dismissTooltip(); guard button.isEnabled else { return }; hoveredButton = button
         hoverTimer = Timer.common(interval: 0.3) { [weak self, weak button] in
             guard let self, let button, button.isEnabled, hoveredButton === button, !button.isHidden, window?.isVisible == true else { return }
-            hoverTimer = nil; let sz = hoverTip.configure(button.hintText), inset = min(8, max(0, (bounds.width - sz.width) / 2))
+            hoverTimer = nil; let sz = hoverTip.configure(button.hintText, maxWidth: max(40, bounds.width - 8)), inset = min(8, max(0, (bounds.width - sz.width) / 2))
             hoverTip.frame = NSRect(x: min(max(inset, button.frame.midX - sz.width / 2), bounds.width - sz.width - inset), y: 30, width: sz.width, height: sz.height); hoverTip.isHidden = false
         }
     }
@@ -301,7 +303,7 @@ private final class ChromeTooltipView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect); wantsLayer = true; layer?.cornerRadius = 5
         label.font = .systemFont(ofSize: 11); label.alignment = .center; label.maximumNumberOfLines = 1
-        label.cell?.wraps = false; label.cell?.usesSingleLineMode = true; addSubview(label); setAccessibilityElement(false); refreshAppearance()
+        label.cell?.wraps = false; label.cell?.usesSingleLineMode = true; label.lineBreakMode = .byTruncatingTail; addSubview(label); setAccessibilityElement(false); refreshAppearance()
     }
     required init?(coder: NSCoder) { nil }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -313,8 +315,8 @@ private final class ChromeTooltipView: NSView {
             layer?.borderWidth = dark ? 0.5 : 0; layer?.borderColor = dark ? OrielPalette.border.withAlphaComponent(0.45).cgColor : nil; label.textColor = dark ? OrielPalette.ink : .white
         }
     }
-    func configure(_ text: String) -> NSSize {
-        label.stringValue = text; let w = ceil(label.intrinsicContentSize.width), h = ceil(label.intrinsicContentSize.height)
+    func configure(_ text: String, maxWidth: CGFloat = .greatestFiniteMagnitude) -> NSSize {
+        label.stringValue = text; let w = min(ceil(label.intrinsicContentSize.width), max(0, maxWidth - 16)), h = ceil(label.intrinsicContentSize.height)
         label.frame = NSRect(x: 8, y: 5, width: w, height: h); return NSSize(width: w + 16, height: h + 10)
     }
 }
@@ -338,7 +340,7 @@ final class ChromeButton: NSButton {
         setHint(label); setAccessibilityLabel(label); focusRingType = .none
     }
     required init?(coder: NSCoder) { nil }
-    func setActive(_ value: Bool, label: String) { if active != value { active = value; needsDisplay = true }; setAccessibilityValue(value); setAccessibilityLabel(label); setHint(label) }
+    func setActive(_ value: Bool, label: String) { if active != value { active = value; needsDisplay = true }; setAccessibilityValue(value ? L("已开启") : L("已关闭")); setAccessibilityLabel(label); setHint(label) }
     func setHint(_ text: String) { hintText = text; setAccessibilityHelp(text) }
     @objc private func pressed() { onHover?(false); onPress(self) }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -352,7 +354,7 @@ final class ChromeButton: NSButton {
         let opacity = iconOpacity; guard opacity > 0, let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.saveGState(); ctx.setAlpha(opacity); ctx.beginTransparencyLayer(auxiliaryInfo: nil); defer { ctx.endTransparencyLayer(); ctx.restoreGState() }
         if isWindowControl {
-            let closing = symbol == .close, fill = isEnabled ? (closing ? NSColor(srgbRed: 1, green: 95 / 255, blue: 87 / 255, alpha: 1) : NSColor(srgbRed: 254 / 255, green: 188 / 255, blue: 46 / 255, alpha: 1)) : NSColor(white: 0.85, alpha: 1)
+            let closing = symbol == .close, fill = isEnabled ? (closing ? NSColor(srgbRed: 1, green: 95 / 255, blue: 87 / 255, alpha: 1) : NSColor(srgbRed: 254 / 255, green: 188 / 255, blue: 46 / 255, alpha: 1)) : ChromePalette.disabled
             let circle = NSBezierPath(ovalIn: NSRect(x: bounds.midX - 5, y: bounds.midY - 5, width: 10, height: 10))
             (isEnabled && isHighlighted ? (fill.blended(withFraction: 0.15, of: .black) ?? fill) : fill).setFill(); circle.fill()
             (fill.blended(withFraction: 0.18, of: .black) ?? fill).setStroke(); circle.lineWidth = 0.7; circle.stroke()

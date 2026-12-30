@@ -16,18 +16,19 @@ final class WindowTabStrip: NSView {
         addButton = Self.iconButton("plus", size: 11, tint: ChromePalette.secondary, label: L("新建页签"))
         overflow = Self.iconButton("ellipsis", size: 11, tint: ChromePalette.ink, label: L("全部页签"))
         super.init(frame: .zero)
+        setAccessibilityElement(true); setAccessibilityRole(.tabGroup); setAccessibilityLabel(L("页签"))
         addButton.target = self; addButton.action = #selector(addPressed); addSubview(addButton)
         overflow.target = self; overflow.action = #selector(overflowPressed); overflow.isHidden = true; addSubview(overflow)
     }
     required init?(coder: NSCoder) { nil }
 
-    fileprivate static func iconButton(_ symbol: String, size: CGFloat, tint: NSColor, label: String?) -> NSButton {
-        let b = NSButton(); b.image = NSImage.orielSymbol(symbol, label, size: size); b.imagePosition = .imageOnly; b.isBordered = false; b.contentTintColor = tint
+    fileprivate static func iconButton(_ symbol: String, size: CGFloat, tint: NSColor, label: String?, hoverFill: Bool = true) -> NSButton {
+        let b: NSButton = hoverFill ? TabStripIconButton() : NSButton(); b.image = NSImage.orielSymbol(symbol, label, size: size); b.imagePosition = .imageOnly; b.isBordered = false; b.contentTintColor = tint
         if let label { b.toolTip = label; b.setAccessibilityLabel(label) }; return b
     }
     func select(_ number: Int) { selectTab(number) }
     func relocalize() {
-        addButton.toolTip = L("新建页签"); addButton.setAccessibilityLabel(L("新建页签"))
+        setAccessibilityLabel(L("页签")); addButton.toolTip = L("新建页签"); addButton.setAccessibilityLabel(L("新建页签"))
         overflow.toolTip = L("全部页签"); overflow.setAccessibilityLabel(L("全部页签"))
     }
 
@@ -125,25 +126,32 @@ private final class TabChip: NSView {
 
     init(tab: ChromeTab, selected: Bool, select: @escaping (Int) -> Void, close: @escaping (Int) -> Void) {
         number = tab.number; self.tab = tab; self.selected = selected; selectTab = select; closeTab = close
-        closeButton = WindowTabStrip.iconButton("xmark", size: 9, tint: selected ? .white : ChromePalette.secondary, label: L("关闭") + tab.title)
+        closeButton = WindowTabStrip.iconButton("xmark", size: 9, tint: selected ? OrielPalette.onAccent : ChromePalette.secondary, label: L("关闭%@", tab.title), hoverFill: false)
         super.init(frame: .zero); wantsLayer = true; layer?.cornerRadius = 5
         titleButton.title = tab.title; titleButton.font = font; titleButton.alignment = .left; titleButton.imagePosition = .noImage
-        titleButton.contentTintColor = selected ? .white : ChromePalette.secondary; titleButton.cell?.lineBreakMode = .byTruncatingTail
-        titleButton.setAccessibilityValue(selected); closeButton.isHidden = true
+        titleButton.contentTintColor = selected ? OrielPalette.onAccent : ChromePalette.secondary; titleButton.cell?.lineBreakMode = .byTruncatingTail
+        // VoiceOver: each chip is a radio button inside the tab group (value 1 = selected); closing stays reachable as a custom action
+        // because the visual close button only appears on hover.
+        titleButton.setAccessibilityRole(.radioButton); titleButton.setAccessibilityLabel(tab.title); titleButton.setAccessibilityValue(selected ? 1 : 0)
+        closeButton.isHidden = true
         for b in [titleButton, closeButton] as [NSButton] { b.isBordered = false; b.target = self; addSubview(b) }
         titleButton.action = #selector(selectPressed); closeButton.action = #selector(closePressed)
         titleButton.canDrag = { [weak self] in self?.canDrag?() ?? false }; titleButton.onDragBegan = { [weak self] in self?.onDragBegan?() }
         titleButton.onDragChanged = { [weak self] in self?.onDragChanged?($0) }; titleButton.onDragEnded = { [weak self] in self?.onDragEnded?() }
         titleButton.onClick = { [weak self] in self?.selectPressed() }
+        titleButton.setAccessibilityCustomActions([NSAccessibilityCustomAction(name: L("关闭%@", tab.title)) { [weak self] in
+            guard let self, enabled else { return false }; closePressed(); return true
+        }])
     }
     required init?(coder: NSCoder) { nil }
     func setEnabled(_ enabled: Bool) { self.enabled = enabled; titleButton.isEnabled = enabled; closeButton.isEnabled = enabled; refresh() }
 
     private func refresh() {
         closeButton.isHidden = !(hovered && enabled)
-        let tint: NSColor = enabled ? (selected ? .white : ChromePalette.secondary) : ChromePalette.disabled
+        // Locked: the current tab keeps a darker neutral chip and ink text so it stays identifiable (≥ 4.5:1) while everything else greys out.
+        let tint: NSColor = enabled ? (selected ? OrielPalette.onAccent : ChromePalette.secondary) : (selected ? ChromePalette.ink : ChromePalette.disabled)
         titleButton.contentTintColor = tint; closeButton.contentTintColor = tint
-        let fill = selected ? (enabled ? OrielPalette.accent : ChromePalette.divider) : (hovered && enabled ? ChromePalette.hover : OrielPalette.field)
+        let fill = selected ? (enabled ? OrielPalette.accentFill : ChromePalette.pressed) : (hovered && enabled ? ChromePalette.hover : OrielPalette.field)
         effectiveAppearance.performAsCurrentDrawingAppearance { layer?.backgroundColor = fill.cgColor }; needsDisplay = true
     }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); refresh() }
@@ -182,13 +190,32 @@ private final class TabTitleButton: NSButton {
     }
 }
 
+/// Borderless icon button for the tab strip (+ and ···) with the same neutral hover / pressed fill as the toolbar.
+@MainActor
+private final class TabStripIconButton: NSButton {
+    private var hovered = false { didSet { needsDisplay = true } }
+    private var tracking: NSTrackingArea?
+    override var isEnabled: Bool { didSet { if !isEnabled { hovered = false }; needsDisplay = true } }
+    override func acceptsFirstMouse(for e: NSEvent?) -> Bool { true }
+    override func updateTrackingAreas() { super.updateTrackingAreas(); installTracking(&tracking, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect]) }
+    override func mouseEntered(with e: NSEvent) { hovered = true }
+    override func mouseExited(with e: NSEvent) { hovered = false }
+    override func draw(_ dirtyRect: NSRect) {
+        if isEnabled && (hovered || isHighlighted) {
+            (isHighlighted ? ChromePalette.pressed : ChromePalette.hover).setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 5, yRadius: 5).fill()
+        }
+        super.draw(dirtyRect)
+    }
+}
+
 @MainActor
 final class TabSwitcherButton: NSButton {
     private var hovered = false { didSet { needsDisplay = true } }
     private var tracking: NSTrackingArea?
     override var isFlipped: Bool { true }
     override var isEnabled: Bool { didSet { needsDisplay = true } }
-    init() { super.init(frame: .zero); isBordered = false; setButtonType(.momentaryChange); focusRingType = .exterior; setAccessibilityLabel(L("切换页签")); toolTip = L("切换页签") }
+    init() { super.init(frame: .zero); isBordered = false; setButtonType(.momentaryChange); focusRingType = .exterior; setAccessibilityRole(.popUpButton); setAccessibilityLabel(L("切换页签")); toolTip = L("切换页签") }
     required init?(coder: NSCoder) { nil }
     func configure(_ tab: ChromeTab?) { title = tab?.title ?? ""; setAccessibilityValue(title); setAccessibilityLabel(L("切换页签")); toolTip = L("切换页签"); needsDisplay = true }
     override func acceptsFirstMouse(for e: NSEvent?) -> Bool { true }

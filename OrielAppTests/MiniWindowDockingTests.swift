@@ -84,7 +84,7 @@ final class MiniWindowDockingTests: XCTestCase {
             watchlist: StockWatchlist(defaults: defaults), preferences: preferences,
             notes: NotesWorkspace(root: root.appending(path: "Notes"), automaticSaving: false),
             noteIsOpenElsewhere: { _, _ in false }, focusNoteElsewhere: { _, _ in false },
-            onStateChange: {}, onNameChange: {}, onClose: { _ in })
+            onStateChange: {}, onLabelChange: {}, onClose: { _ in })
         addTeardownBlock { @MainActor in
             session.dispose()
             try? FileManager.default.removeItem(at: root)
@@ -103,6 +103,50 @@ final class MiniWindowDockingTests: XCTestCase {
     private func movePointer(to point: CGPoint) throws {
         // Dispatch only within this test process, without moving the hardware pointer.
         NSApp.sendEvent(try mouseEvent(.mouseMoved, at: point))
+    }
+
+    func testApplyingDefaultsKeepsWindowBehaviorAndVisibility() throws {
+        _ = NSApplication.shared
+        let area = try XCTUnwrap(NSScreen.main).visibleFrame
+        let (session, panel, _, preferences) = try makeSession(frame: CGRect(x: area.midX, y: area.midY, width: 240, height: 180))
+        session.setAppearsOnAllSpaces(true)
+        session.setAutomaticFolding(true)
+        session.setLocked(true)
+        preferences.backgroundOpacity = 0.35
+        session.applyDefaults()
+        XCTAssertEqual(session.snapshot?.automaticFolding, true)
+        XCTAssertEqual(session.snapshot?.isLocked, true)
+        XCTAssertTrue(session.appearsOnAllSpaces)
+        XCTAssertEqual(panel.chrome.windowButton.restingOpacity, OrielPalette.effectiveOpacity(0.35))
+
+        session.setAutomaticHiding(true)
+        let visible = session.snapshot?.isVisible
+        session.applyDefaults()
+        XCTAssertEqual(session.snapshot?.automaticHiding, true)
+        XCTAssertEqual(session.snapshot?.isVisible, visible)
+        session.hide()
+        preferences.width = 315
+        session.applyDefaults()
+        XCTAssertEqual(session.snapshot?.isVisible, false)
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertEqual(session.snapshot?.isLocked, true)
+        XCTAssertEqual(session.snapshot?.frame.width, preferences.width - 8)
+    }
+
+    func testLockRecoveryTracksEffectiveToolbarOpacity() throws {
+        _ = NSApplication.shared
+        let area = try XCTUnwrap(NSScreen.main).visibleFrame
+        let (session, panel, _, preferences) = try makeSession(frame: CGRect(x: area.midX, y: area.midY, width: 240, height: 180))
+        session.setEmphasis(.highlighted)
+        session.setLocked(true)
+        let unlock = try XCTUnwrap(panel.childWindows?.compactMap { $0.contentView as? ChromeButton }.first)
+        XCTAssertGreaterThanOrEqual(unlock.restingOpacity, 0.9)
+        XCTAssertEqual(unlock.restingOpacity, panel.chrome.windowButton.restingOpacity)
+        session.setEmphasis(.normal)
+        preferences.backgroundOpacity = 0.2
+        session.applyDefaults()
+        XCTAssertEqual(unlock.restingOpacity, OrielPalette.effectiveOpacity(0.2))
+        XCTAssertEqual(unlock.restingOpacity, panel.chrome.windowButton.restingOpacity)
     }
 
     private func drag(_ panel: MiniPanel, to origin: CGPoint, beforeRelease: () -> Void = {}) throws {
@@ -208,7 +252,7 @@ final class MiniWindowDockingTests: XCTestCase {
         XCTAssertEqual(panel.frame.size, CGSize(width: start.width + 40, height: start.height))
         try drag(panel, to: CGPoint(x: area.minX, y: start.minY))
         XCTAssertEqual(panel.frame.size, CGSize(width: start.width + 40, height: start.height))
-        session.applyDefaults(preferences)
+        session.applyDefaults()
         XCTAssertEqual(panel.frame.size, CGSize(width: preferences.width, height: preferences.height))
         XCTAssertEqual(session.snapshot?.dockedEdge, .left)
     }

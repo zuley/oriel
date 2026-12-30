@@ -22,7 +22,12 @@ public final class ShellTerminalView: LocalProcessTerminalView {
         processDelegate = directoryObserver
     }
     public var shellPID: pid_t { isRunning ? process.shellPid : 0 }
-    public var hasForegroundJob: Bool { guard isRunning, !isClosing, process.shellPid > 0 else { return false }; let fg = tcgetpgrp(process.childfd); return fg > 0 && fg != process.shellPid }
+    public var foregroundJobGroup: pid_t? {
+        guard isRunning, !isClosing, process.shellPid > 0 else { return nil }
+        let group = tcgetpgrp(process.childfd)
+        return group > 0 && group != process.shellPid ? group : nil
+    }
+    public var hasForegroundJob: Bool { foregroundJobGroup != nil }
 
     static func directoryName(from reported: String?) -> String? {
         guard var path = reported, !path.isEmpty else { return nil }

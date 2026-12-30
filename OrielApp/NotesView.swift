@@ -57,7 +57,7 @@ struct NotesView: View {
                 Text(session.document.title).font(.system(size: 12, weight: .semibold)).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                 orielIconButton("plus", L("新建便签")) { open(workspace.create()) }
                 Menu { menuItems } label: { Image(systemName: "ellipsis").font(.system(size: 12, weight: .medium)).frame(width: 22, height: 22).contentShape(Rectangle()) }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel(L("便签操作"))
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(OrielPalette.text).foregroundStyle(OrielPalette.text).accessibilityLabel(L("便签操作")).help(L("便签操作"))
             }
             if workspace.loadError != nil { orielIconButton("exclamationmark.circle", L("便签恢复提示"), action: showRecovery).foregroundStyle(Color(nsColor: OrielPalette.amber)) }
             NoteStatus(document: session.document, workspace: workspace).frame(minWidth: 18)
@@ -128,6 +128,9 @@ struct NotesView: View {
         }
     }
 
+    /// The note open in the editor, marked in the list so the drawer shows where you are.
+    private func isCurrent(_ doc: NoteDocument) -> Bool { !session.showingTrash && doc.id == session.document.id }
+
     private func noteRow(_ doc: NoteDocument, compact: Bool) -> some View {
         Button { if session.showingTrash { restore(doc) } else { open(doc) } } label: {
             HStack(spacing: compact ? 5 : 7) {
@@ -142,7 +145,9 @@ struct NotesView: View {
                 if let err = doc.errorMessage { Image(systemName: "exclamationmark.circle.fill").font(.system(size: 10)).foregroundStyle(Color(nsColor: OrielPalette.amber)).help(err) }
                 if !compact { Image(systemName: session.showingTrash ? "arrow.uturn.backward" : "chevron.right").font(.system(size: 9, weight: .medium)).foregroundStyle(OrielPalette.mutedText.opacity(0.6)) }
             }.padding(.horizontal, compact ? 6 : 8).padding(.vertical, 6).modifier(RowHighlight())
+                .background(isCurrent(doc) ? Color(nsColor: OrielPalette.pressed).opacity(0.8) : .clear, in: RoundedRectangle(cornerRadius: 6))
         }
+        .accessibilityAddTraits(isCurrent(doc) ? .isSelected : [])
         .accessibilityLabel(session.showingTrash ? L("恢复：") + doc.title : doc.title)
         .contextMenu {
             if session.showingTrash { Button(L("恢复")) { restore(doc) } }
@@ -176,7 +181,7 @@ struct NotesView: View {
 
     private var noteChoices: some View {
         Menu(L("切换便签")) {
-            ForEach(workspace.list()) { d in Button((d.record.pinned ? "⌃ " : "") + d.title) { open(d) } }
+            ForEach(workspace.list()) { d in Button { open(d) } label: { if d.record.pinned { Label(d.title, systemImage: "pin") } else { Text(d.title) } } }
             if workspace.list().isEmpty { Text(L("暂无便签")) }
         }
     }
@@ -216,12 +221,25 @@ struct NotesEditor: NSViewRepresentable {
     @ObservedObject private var l10n = Localization.shared
     @ObservedObject var document: NoteDocument
     var compact = false
+
+    /// Restores the saved scroll offset once SwiftUI has given the scroll view its real size. Restoring while the clip view
+    /// is still zero-height let the offset exceed the document, hiding the first lines under the header with blank space below.
+    @MainActor static func restoreScroll(_ scroll: NSScrollView, editor: NSTextView, offset: CGFloat, attempt: Int = 0) {
+        DispatchQueue.main.async { [weak scroll, weak editor] in
+            guard let scroll, let editor else { return }
+            if scroll.contentSize.height < 1, attempt < 8 { restoreScroll(scroll, editor: editor, offset: offset, attempt: attempt + 1); return }
+            if let lm = editor.layoutManager, let tc = editor.textContainer { lm.ensureLayout(for: tc) }
+            let limit = max(0, editor.frame.height - scroll.contentSize.height)
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: min(max(0, offset), limit)))
+            scroll.reflectScrolledClipView(scroll.contentView); (scroll as? NotesScrollView)?.clampToDocument()
+        }
+    }
     func makeNSView(context: Context) -> NSScrollView {
         context.coordinator.syncedText = document.text
         let scroll: NSScrollView, editor: NotesTextView
         if let cached = document.editorView, let existing = cached.documentView as? NotesTextView { scroll = cached; editor = existing }
         else {
-            scroll = NSScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.borderType = .noBorder
+            scroll = NotesScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.borderType = .noBorder
             editor = NotesTextView(frame: scroll.bounds); editor.note = document
             editor.isRichText = false; editor.importsGraphics = false; editor.usesFindBar = true; editor.isIncrementalSearchingEnabled = true
             editor.allowsUndo = true; editor.isAutomaticQuoteSubstitutionEnabled = false; editor.isAutomaticDashSubstitutionEnabled = false
@@ -234,11 +252,7 @@ struct NotesEditor: NSViewRepresentable {
             let len = (document.text as NSString).length, start = min(document.selection.location, len)
             editor.setSelectedRange(NSRange(location: start, length: min(document.selection.length, len - start)))
             scroll.documentView = editor; document.editorView = scroll
-            DispatchQueue.main.async { [weak scroll, weak editor] in
-                guard let scroll, let editor else { return }
-                scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, min(self.document.scrollY, editor.bounds.height - scroll.contentSize.height))))
-                scroll.reflectScrolledClipView(scroll.contentView)
-            }
+            Self.restoreScroll(scroll, editor: editor, offset: document.scrollY)
         }
         editor.compact = compact; editor.delegate = context.coordinator; context.coordinator.editor = editor
         document.commitEditing = { [weak editor] in editor?.commit() }; return scroll
@@ -267,6 +281,20 @@ struct NotesEditor: NSViewRepresentable {
             guard t.replacingCharacters(in: range, with: rep).utf8.count > NoteRecord.textLimit else { return true }
             note.errorMessage = NotesError.tooLarge.localizedDescription; NSSound.beep(); return false
         }
+    }
+}
+
+/// Keeps the clip view inside the document whenever the scroll view is re-tiled. The editor is created before SwiftUI
+/// sizes it, so an offset taken while the view was tiny (restored position or caret auto-scroll) used to survive the
+/// resize and hide the first lines under the header with blank space below.
+final class NotesScrollView: NSScrollView {
+    override func tile() { super.tile(); clampToDocument() }
+    func clampToDocument() {
+        guard let doc = documentView else { return }
+        if doc.frame.origin != .zero { doc.setFrameOrigin(.zero) }
+        let maxY = max(0, doc.frame.height - contentView.bounds.height), y = contentView.bounds.minY
+        guard y > maxY + 0.5 || y < 0 else { return }
+        contentView.scroll(to: NSPoint(x: contentView.bounds.minX, y: min(max(0, y), maxY))); reflectScrolledClipView(contentView)
     }
 }
 

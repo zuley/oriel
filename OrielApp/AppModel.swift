@@ -53,7 +53,7 @@ final class AppModel: NSObject, ObservableObject {
             number: nextWindowNumber, frame: frame, group: group, library: library, watchlist: watchlist, preferences: preferences,
             noteIsOpenElsewhere: { [weak self] n, ex in self?.windows.contains { $0.id != ex && $0.containsNote(n) } ?? false },
             focusNoteElsewhere: { [weak self] n, ex in guard let target = self?.windows.first(where: { $0.id != ex && $0.containsNote(n) }) else { return false }; target.revealNote(n); return true },
-            onStateChange: { [weak self] in self?.refreshWindowEmphasis() }, onNameChange: { [weak self] in self?.objectWillChange.send() },
+            onStateChange: { [weak self] in self?.refreshWindowEmphasis() }, onLabelChange: { [weak self] in self?.objectWillChange.send() },
             onClose: { [weak self] id in self?.windows.removeAll { $0.id == id }; self?.refreshWindowEmphasis() })
         nextWindowNumber += 1; windows.append(w); refreshWindowEmphasis()
         if w.needsTransparencyRecovery { w.findWindow() }
@@ -107,7 +107,6 @@ final class AppModel: NSObject, ObservableObject {
         guard windows.indices.contains(index), windows[index].menuTitle == item.title else { return nil }
         return windows[index].id
     }
-    func applyDefaults(to id: UUID) { windows.first { $0.id == id }?.applyDefaults(preferences) }
     func quit() { NSApplication.shared.terminate(nil) }
     var dataDirectory: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appending(path: Bundle.main.bundleIdentifier ?? "app.oriel.mac") }
     func exportData(to dst: URL) async throws -> URL { try await DataExport(source: dataDirectory).export(to: dst, notes: .shared, library: library, defaults: .standard) }

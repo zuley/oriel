@@ -306,7 +306,7 @@ final class WindowChromeLayoutTests: XCTestCase {
         XCTAssertEqual(toggles, 1)
         chrome.update(isLocked: false, automaticHiding: false, automaticFolding: true)
         chrome.layoutSubtreeIfNeeded()
-        XCTAssertEqual(chrome.foldButton.accessibilityLabel(), L("保持展开"))
+        XCTAssertEqual(chrome.foldButton.accessibilityLabel(), L("关闭悬停展开"))
         overflow.performClick(nil)
         chrome.layoutSubtreeIfNeeded()
         XCTAssertFalse(overflow.isHidden)
