@@ -9,7 +9,7 @@ final class AppModel: NSObject, ObservableObject {
     let preferences = AppPreferences.shared
     private let library = NovelLibrary(), watchlist = StockWatchlist(), group = WindowGroupController()
     @Published private(set) var windows: [MiniWindowSession] = []
-    private var nextWindowNumber = 1, management: ManagementWindow?
+    private var nextWindowNumber = 1, settingsWindow: AppSettingsWindow?
     private var terminationObserver: NSObjectProtocol?, editingMonitor: Any?
     private var trackingMenus: [NSMenu] = [], menuHoverTimer: Timer?, lastMenuHoveredWindow: UUID?
 
@@ -31,7 +31,18 @@ final class AppModel: NSObject, ObservableObject {
         nc.addObserver(self, selector: #selector(menuBegan(_:)), name: NSMenu.didBeginTrackingNotification, object: nil)
         nc.addObserver(self, selector: #selector(menuEnded(_:)), name: NSMenu.didEndTrackingNotification, object: nil)
     }
-    func showManagement(section: ManagementState.Section? = nil) { if management == nil { management = ManagementWindow(model: self) }; management?.present(section: section) }
+    func openMiniWindow() {
+        if let window = windows.last(where: { $0.isVisibleOnActiveSpace }) ?? windows.last {
+            window.show()
+        } else {
+            create()
+        }
+    }
+
+    func showSettings() {
+        if settingsWindow == nil { settingsWindow = AppSettingsWindow(model: self) }
+        settingsWindow?.present()
+    }
 
     func create() {
         let ptr = NSEvent.mouseLocation
@@ -45,35 +56,56 @@ final class AppModel: NSObject, ObservableObject {
             onStateChange: { [weak self] in self?.refreshWindowEmphasis() }, onNameChange: { [weak self] in self?.objectWillChange.send() },
             onClose: { [weak self] id in self?.windows.removeAll { $0.id == id }; self?.refreshWindowEmphasis() })
         nextWindowNumber += 1; windows.append(w); refreshWindowEmphasis()
+        if w.needsTransparencyRecovery { w.findWindow() }
     }
-    func hoverWindow(_ id: UUID, inside: Bool) { if inside { group.hover(id) } else { group.endHover(id) }; refreshWindowEmphasis() }
-    func clearWindowHover() { group.hover(nil); refreshWindowEmphasis() }
     private func refreshWindowEmphasis() { windows.forEach { $0.setEmphasis(group.emphasis(for: $0.id)) } }
 
     @objc private func menuBegan(_ n: Notification) {
-        guard let menu = n.object as? NSMenu else { return }; if !trackingMenus.contains(where: { $0 === menu }) { trackingMenus.append(menu) }
-        if menuHoverTimer == nil { menuHoverTimer = Timer.common(interval: 0.03, repeats: true) { [weak self] in self?.updateMenuHover() } }; updateMenuHover()
+        guard !windows.isEmpty, let menu = n.object as? NSMenu,
+              !trackingMenus.contains(where: { $0 === menu }) else { return }
+        trackingMenus.append(menu)
+        if menuHoverTimer == nil {
+            menuHoverTimer = Timer.common(interval: 0.03, repeats: true) { [weak self] in self?.updateMenuHover() }
+        }
+        updateMenuHover()
     }
     @objc private func menuEnded(_ n: Notification) {
-        guard let menu = n.object as? NSMenu else { return }; trackingMenus.removeAll { $0 === menu }
-        guard trackingMenus.isEmpty else { updateMenuHover(); return }; menuHoverTimer?.invalidate(); menuHoverTimer = nil
-        if lastMenuHoveredWindow != nil { lastMenuHoveredWindow = nil; clearWindowHover() }
+        guard let menu = n.object as? NSMenu, let index = trackingMenus.firstIndex(where: { $0 === menu }) else { return }
+        trackingMenus.remove(at: index)
+        if trackingMenus.isEmpty {
+            menuHoverTimer?.invalidate(); menuHoverTimer = nil
+        }
+        updateMenuHover()
     }
     private func updateMenuHover() {
-        let id = trackingMenus.lazy.compactMap(hoveredWindowID(in:)).first; guard id != lastMenuHoveredWindow else { return }
-        lastMenuHoveredWindow = id; if let id { hoverWindow(id, inside: true) } else { clearWindowHover() }
+        // SwiftUI can populate the menu after AppKit has begun tracking it.
+        let list = trackingMenus.lazy.compactMap(windowListMenu(in:)).first
+        let sampler = ResourceSampler.shared
+        if list != nil && !sampler.isRunning {
+            sampler.start { [weak self] in (self?.windows ?? []).map { ($0.id, $0.resourceSources) } }
+        } else if list == nil && sampler.isRunning {
+            sampler.stop()
+        }
+        let id = list.flatMap(hoveredWindowID(in:))
+        guard id != lastMenuHoveredWindow else { return }
+        lastMenuHoveredWindow = id; group.hover(id); refreshWindowEmphasis()
     }
-    private func hoveredWindowID(in root: NSMenu) -> UUID? {
-        var seen = Set<ObjectIdentifier>(), cur: NSMenu? = root
-        while let menu = cur, seen.insert(ObjectIdentifier(menu)).inserted, let item = menu.highlightedItem {
-            let owner = menu.title.isEmpty ? menu.supermenu?.items.first { $0.submenu === menu }?.title : menu.title
-            if let lead = owner == L("重置小窗") ? 0 : (owner == L("小窗") ? 1 : nil) {
-                let items = menu.items.filter { !$0.isSeparatorItem && !$0.isHidden }
-                if let idx = items.firstIndex(where: { $0 === item }).map({ $0 - lead }), windows.indices.contains(idx), windows[idx].name == item.title { return windows[idx].id }
-            }
-            cur = item.submenu
+    private func windowListMenu(in root: NSMenu) -> NSMenu? {
+        var current: NSMenu? = root
+        while let menu = current {
+            if menu.indexOfItem(withTitle: L("新建小窗")) >= 0 { return menu }
+            current = menu.highlightedItem?.submenu
         }
         return nil
+    }
+    private func hoveredWindowID(in menu: NSMenu) -> UUID? {
+        guard let item = menu.highlightedItem else { return nil }
+        let items = menu.items.filter { !$0.isSeparatorItem && !$0.isHidden }
+        guard let start = items.firstIndex(where: { $0.title == L("新建小窗") }),
+              let selected = items.firstIndex(where: { $0 === item }) else { return nil }
+        let index = selected - start - 1
+        guard windows.indices.contains(index), windows[index].menuTitle == item.title else { return nil }
+        return windows[index].id
     }
     func applyDefaults(to id: UUID) { windows.first { $0.id == id }?.applyDefaults(preferences) }
     func quit() { NSApplication.shared.terminate(nil) }

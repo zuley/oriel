@@ -231,7 +231,7 @@ final class MiniWindowDockingTests: XCTestCase {
         try drag(panel, to: left)
         XCTAssertEqual(session.snapshot?.dockedEdge, .left)
         XCTAssertEqual(session.snapshot?.isVisible, false)
-        XCTAssertNotNil(session.thumbnail)
+        XCTAssertEqual(session.menuTitle, L("%@ · 已隐藏", session.name))
         XCTAssertEqual(NotesWorkspace(root: root.appending(path: "Notes")).list().first?.text, "已输入")
 
         try movePointer(to: CGPoint(x: panel.frame.midX, y: panel.frame.midY))

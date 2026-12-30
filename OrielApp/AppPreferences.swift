@@ -22,7 +22,6 @@ final class AppPreferences: ObservableObject {
     @Published var height: Double { didSet { let v = Self.bounded(height, 90...1200, fallback: 360); if height != v { height = v } else { defaults.set(v, forKey: "window.defaults.height") } } }
     @Published var backgroundOpacity: Double { didSet { let v = Self.bounded(backgroundOpacity, 0...1, fallback: 0.75); if backgroundOpacity != v { backgroundOpacity = v } else { defaults.set(v, forKey: "window.defaults.background") } } }
     @Published var contentOpacity: Double { didSet { let v = Self.bounded(contentOpacity, 0...1, fallback: 0.75); if contentOpacity != v { contentOpacity = v } else { defaults.set(v, forKey: "window.defaults.content") } } }
-    @Published var openAtLaunch: Bool { didSet { defaults.set(openAtLaunch, forKey: "management.openAtLaunch") } }
     @Published var appearance: AppAppearance {
         didSet {
             defaults.set(appearance.rawValue, forKey: OrielPalette.appearanceKey)
@@ -37,13 +36,12 @@ final class AppPreferences: ObservableObject {
         height = Self.bounded(defaults.object(forKey: "window.defaults.height") as? Double ?? 360, 90...1200, fallback: 360)
         backgroundOpacity = Self.bounded(defaults.object(forKey: "window.defaults.background") as? Double ?? 0.75, 0...1, fallback: 0.75)
         contentOpacity = Self.bounded(defaults.object(forKey: "window.defaults.content") as? Double ?? 0.75, 0...1, fallback: 0.75)
-        openAtLaunch = defaults.object(forKey: "management.openAtLaunch") as? Bool ?? true
         let stored = AppAppearance(rawValue: defaults.string(forKey: OrielPalette.appearanceKey) ?? "") ?? .system
         appearance = stored; stockColorScheme = StockColorScheme(rawValue: defaults.string(forKey: Self.stockColorSchemeKey) ?? "") ?? .redUp
         if defaults === UserDefaults.standard { OrielPalette.applyAppearance(stored) }
     }
     var currentPreset: WindowPreset? { WindowPreset.all.first { $0.matches(width: width, height: height, background: backgroundOpacity, content: contentOpacity) } }
     func apply(_ preset: WindowPreset) { width = preset.width; height = preset.height; backgroundOpacity = preset.backgroundOpacity; contentOpacity = preset.contentOpacity }
-    func reset() { width = 280; height = 360; backgroundOpacity = 0.75; contentOpacity = 0.75; openAtLaunch = true; appearance = .system; stockColorScheme = .redUp }
+    func reset() { width = 280; height = 360; backgroundOpacity = 0.75; contentOpacity = 0.75; appearance = .system; stockColorScheme = .redUp }
     private static func bounded(_ v: Double, _ range: ClosedRange<Double>, fallback: Double) -> Double { v.isFinite ? min(range.upperBound, max(range.lowerBound, v)) : fallback }
 }

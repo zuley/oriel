@@ -9,14 +9,11 @@ final class AppPreferencesTests: XCTestCase {
         let settings = AppPreferences(defaults: store)
         XCTAssertEqual(settings.width, 280)
         XCTAssertEqual(settings.backgroundOpacity, 0.75)
-        XCTAssertTrue(settings.openAtLaunch)
         settings.width = 420
         settings.contentOpacity = 0.25
-        settings.openAtLaunch = false
         let restored = AppPreferences(defaults: store)
         XCTAssertEqual(restored.width, 420)
         XCTAssertEqual(restored.contentOpacity, 0.25)
-        XCTAssertFalse(restored.openAtLaunch)
     }
     func testInvalidValuesAreClampedAndResetRestoresOnlyOwnedDefaults() throws {
         let suite = UUID().uuidString

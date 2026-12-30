@@ -7,14 +7,22 @@ struct OrielApp: App {
     @ObservedObject private var l10n = Localization.shared
     var body: some Scene {
         MenuBarExtra {
-            Button(L("打开 Oriel")) { model.showManagement() }; Button(L("新建小窗")) { model.create() }; Divider()
-            if !model.windows.isEmpty { Menu(L("重置小窗")) { ForEach(model.windows) { w in Button(w.name) { w.resetToDefaults() } } }; Divider() }
+            windowActions
+            Divider()
+            Button(L("设置…")) { model.showSettings() }.keyboardShortcut(",")
             Button(L("退出 Oriel")) { model.quit() }.keyboardShortcut("q")
         } label: { Image(nsImage: Self.menuBarIcon).accessibilityLabel("Oriel").help(L("Oriel · 半窗")) }
         .menuBarExtraStyle(.menu)
         .commands {
-            CommandGroup(replacing: .appSettings) { Button(L("设置…")) { model.showManagement(section: .settings) }.keyboardShortcut(",") }
-            CommandMenu(L("小窗")) { Button(L("新建小窗")) { model.create() }; ForEach(model.windows) { WindowMenu(window: $0) } }
+            CommandGroup(replacing: .appSettings) { Button(L("设置…")) { model.showSettings() }.keyboardShortcut(",") }
+            CommandMenu(L("小窗")) { windowActions }
+        }
+    }
+    @ViewBuilder private var windowActions: some View {
+        Button(L("新建小窗")) { model.create() }
+        if !model.windows.isEmpty {
+            Divider()
+            ForEach(model.windows) { WindowMenu(window: $0) }
         }
     }
     private static let menuBarIcon: NSImage = {
@@ -26,14 +34,27 @@ struct OrielApp: App {
 
 private struct WindowMenu: View {
     @ObservedObject private var l10n = Localization.shared
+    @ObservedObject private var sampler = ResourceSampler.shared
     @ObservedObject var window: MiniWindowSession
     var body: some View {
-        Menu(window.name) {
+        Menu(window.menuTitle) {
+            let visible = window.snapshot?.isVisible == true
+            Button(visible ? L("前置小窗") : L("显示小窗")) { window.show() }
+            if visible { Button(L("收起到菜单栏")) { window.hide() } }
+            Button(L("重命名")) { window.show(); window.requestRename() }
+                .disabled(window.snapshot?.isLocked == true)
+            Divider()
             Toggle(L("锁定穿透"), isOn: Binding(get: { window.snapshot?.isLocked ?? false }, set: window.setLocked))
             Toggle(L("悬停展开"), isOn: Binding(get: { window.snapshot?.automaticFolding ?? false }, set: window.setAutomaticFolding))
             Toggle(L("边缘唤醒"), isOn: Binding(get: { window.snapshot?.automaticHiding ?? false }, set: window.setAutomaticHiding))
             Toggle(L("在所有桌面显示"), isOn: Binding(get: { window.appearsOnAllSpaces }, set: window.setAppearsOnAllSpaces))
-            Button(L("重置小窗")) { window.resetToDefaults() }; Button(L("关闭小窗")) { window.close() }
+            Divider()
+            Button(L("重置小窗")) { window.resetToDefaults() }
+            Button(L("关闭小窗")) { window.close() }
+            if let usage = sampler.windows[window.id], !usage.isEmpty {
+                Divider()
+                Text(L("内存 %@，CPU %@", usage.memoryText, usage.cpuText)).help(usage.helpText)
+            }
         }
     }
 }
@@ -41,10 +62,15 @@ private struct WindowMenu: View {
 @MainActor
 final class OrielAppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillFinishLaunching(_ notification: Notification) {
-        OrielPalette.applyAppearance(AppModel.shared.preferences.appearance); if AppModel.shared.preferences.openAtLaunch { NSApp.setActivationPolicy(.regular) }
+        OrielPalette.applyAppearance(AppModel.shared.preferences.appearance)
     }
-    func applicationDidFinishLaunching(_ notification: Notification) { DispatchQueue.main.async { if AppModel.shared.preferences.openAtLaunch { AppModel.shared.showManagement() } } }
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { AppModel.shared.showManagement(); return true }
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        DispatchQueue.main.async { AppModel.shared.openMiniWindow() }
+    }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        AppModel.shared.openMiniWindow()
+        return false
+    }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if let msg = CloseGuard.message(busy: AppModel.shared.windows.flatMap(\.busyTerminalTitles), intent: .quitting) {

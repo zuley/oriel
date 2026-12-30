@@ -48,6 +48,7 @@ final class ResourceSampler: ObservableObject {
     static let shared = ResourceSampler(), interval: TimeInterval = 2
     @Published private(set) var windows: [UUID: WindowResourceUsage] = [:]
     private var timer: Timer?, provider: (() -> [(id: UUID, sources: WindowResourceSources)])?
+    var isRunning: Bool { timer != nil }
     private var lastCPU: [pid_t: (ticks: UInt64, start: UInt64, at: UInt64)] = [:]
     func start(windows: @escaping () -> [(id: UUID, sources: WindowResourceSources)]) {
         provider = windows; guard timer == nil else { return }; sample()

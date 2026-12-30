@@ -8,7 +8,6 @@ final class MiniWindowSession: ObservableObject, Identifiable {
     let number: Int
     @Published private(set) var name: String
     @Published private(set) var snapshot: WindowSnapshot?
-    @Published private(set) var thumbnail: NSImage?
     @Published private(set) var needsTransparencyRecovery = false
     @Published private(set) var appearsOnAllSpaces = false
     private let group: WindowGroupController, preferences: AppPreferences
@@ -49,7 +48,7 @@ final class MiniWindowSession: ObservableObject, Identifiable {
     }
     func rename(_ text: String) { guard panel != nil, let name = Self.validatedName(text), name != self.name else { return }; self.name = name; usesDefaultName = false; panel?.setWindowName(name); onNameChange() }
 
-    private func requestRename() {
+    func requestRename() {
         guard let panel, snapshot?.isVisible == true, snapshot?.isLocked == false, panel.attachedSheet == nil else { return }
         panel.cancelGeometryInteraction(); geometryInteractionChanged(nil, for: id); group.send(.pointer(NSEvent.mouseLocation, editing: true), to: id); synchronize()
         let field = ValidatedField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
@@ -60,7 +59,7 @@ final class MiniWindowSession: ObservableObject, Identifiable {
         field.selectText(nil)
     }
 
-    func applyDefaults(_ preferences: AppPreferences) { panel?.applyDefaults(preferences); if snapshot?.isVisible == false { refreshThumbnail(includeHidden: true) } }
+    func applyDefaults(_ preferences: AppPreferences) { panel?.applyDefaults(preferences) }
     func setEmphasis(_ emphasis: WindowGroupController.Emphasis) { panel?.setEmphasis(emphasis) }
     var resourceSources: WindowResourceSources { panel?.resourceSources ?? .init() }
     func containsNote(_ id: UUID) -> Bool { panel?.containsNote(id) ?? false }
@@ -88,15 +87,18 @@ final class MiniWindowSession: ObservableObject, Identifiable {
     func findWindow() { recover(); panel?.revealTransparencySettings() }
     func hide() { group.send(.hide, to: id); synchronize() }
     func resetToDefaults() { recover(); setAppearsOnAllSpaces(false); applyDefaults(preferences); if needsTransparencyRecovery { panel?.revealTransparencySettings() }; panel?.orderFrontRegardless() }
-    func showFromWorkspace() { if needsTransparencyRecovery && snapshot?.isVisible == false { findWindow() } else if snapshot?.isVisible == false { recover() } else { panel?.orderFrontRegardless() } }
 
-    func refreshThumbnail(includeHidden: Bool = false) {
-        guard let panel, (panel.isVisible || includeHidden), !panel.isDisposed, snapshot?.isFolded != true, let view = panel.chrome else { return }
-        if includeHidden { view.layoutSubtreeIfNeeded() }
-        let b = view.bounds; guard b.width > 0, b.height > 0 else { return }; let scale = min(2, 768 / b.width, 440 / b.height)
-        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: max(1, Int((b.width * scale).rounded())), pixelsHigh: max(1, Int((b.height * scale).rounded())),
-                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return }
-        rep.size = b.size; view.cacheDisplay(in: b, to: rep); let img = NSImage(size: b.size); img.addRepresentation(rep); thumbnail = img
+    var menuTitle: String { snapshot?.isVisible == false ? L("%@ · 已隐藏", name) : name }
+    var isVisibleOnActiveSpace: Bool { snapshot?.isVisible == true && panel?.isOnActiveSpace == true }
+
+    func show() {
+        guard let panel, let snapshot else { return }
+        let moveHere = !appearsOnAllSpaces && !panel.isOnActiveSpace
+        if moveHere { panel.collectionBehavior.insert(.moveToActiveSpace) }
+        defer { if moveHere { panel.collectionBehavior.remove(.moveToActiveSpace) } }
+        if needsTransparencyRecovery { findWindow() }
+        else if !snapshot.isVisible || snapshot.isFolded { recover() }
+        panel.orderFrontRegardless()
     }
 
     func close(endingJobs: Bool = false) {
@@ -111,13 +113,12 @@ final class MiniWindowSession: ObservableObject, Identifiable {
     func dispose() {
         if let languageObserver { NotificationCenter.default.removeObserver(languageObserver); self.languageObserver = nil }
         guard panel != nil else { return }; stopSampling(); group.send(.close, to: id); panel?.dispose(); panel = nil
-        thumbnail = nil; needsTransparencyRecovery = false; synchronize(); onClose(id)
+        needsTransparencyRecovery = false; synchronize(); onClose(id)
     }
 
     private func synchronize() {
         let current = group.snapshot(for: id)
         if snapshot != current {
-            if let prev = snapshot, let current, (prev.isVisible && !current.isVisible || !prev.isFolded && current.isFolded) { refreshThumbnail() }
             if let current { panel?.apply(current) }; snapshot = current; onStateChange()
         }
         guard let current, current.automaticHiding || current.automaticFolding else { stopSampling(); return }

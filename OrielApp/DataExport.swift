@@ -43,7 +43,7 @@ struct DataExport {
     }
     static func preferences(_ defaults: UserDefaults) -> [String: Any] {
         defaults.dictionaryRepresentation().filter { k, _ in
-            k.hasPrefix("window.defaults.") || k == "management.openAtLaunch" || k.hasPrefix("novel.") || k == "watchlist.symbols.v1" ||
+            k.hasPrefix("window.defaults.") || k.hasPrefix("novel.") || k == "watchlist.symbols.v1" ||
             k == L10n.languageKey || k == OrielPalette.appearanceKey || k == AppPreferences.stockColorSchemeKey
         }
     }
