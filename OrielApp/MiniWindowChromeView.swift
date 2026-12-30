@@ -72,10 +72,12 @@ final class MiniWindowChromeView: NSView {
     required init?(coder: NSCoder) { nil }
 
     override func layout() {
-        super.layout(); dismissTooltip()
+        super.layout()
         if transitioningTitle != nil, abs(bounds.width - transitioningTitleWidth) > 0.5 { interruptTitleTransition() }
-        if !isFolded { expandedHeight = bounds.height }
         let pageHeight = isFolded ? expandedHeight : bounds.height, layout = makeLayout(height: pageHeight, expanded: controlsExpanded || controlsCollapsing)
+        // 展开动画结束会再次布局。按钮位置未变时保留等待中的悬停提示。
+        if !hoverTip.isHidden || layout != layoutState || bounds.height != expandedHeight { dismissTooltip() }
+        if !isFolded { expandedHeight = bounds.height }
         layoutState = layout
         let frames = [layout.close, layout.hide, layout.addTab, layout.fold, layout.edgeReveal, layout.spaces, layout.window, layout.lock, layout.overflow]
         for (b, f) in zip(toolbarButtons, frames) {
@@ -169,7 +171,7 @@ final class MiniWindowChromeView: NSView {
         edgeRevealButton.setActive(automaticHiding, label: automaticHiding ? L("关闭边缘唤醒") : L("开启边缘唤醒"))
         edgeRevealButton.setAccessibilityValue(automaticHiding ? L("边缘唤醒已开启") : L("边缘唤醒已关闭"))
         foldButton.setActive(automaticFolding, label: automaticFolding ? L("关闭悬停展开") : L("开启悬停展开"))
-        windowButton.setHint(L("透明度设置")); lockButton.setActive(isLocked, label: isLocked ? L("解除锁定穿透") : L("锁定穿透"))
+        windowButton.setAccessibilityHelp(L("透明度设置")); lockButton.setActive(isLocked, label: isLocked ? L("解除锁定穿透") : L("锁定穿透"))
         if changed { needsLayout = true }
     }
     func setAppearsOnAllSpaces(_ enabled: Bool) {
@@ -178,7 +180,7 @@ final class MiniWindowChromeView: NSView {
     }
     func relocalize() {
         let keys = ["关闭小窗", "隐藏小窗", "新建页签", "开启悬停展开", "边缘唤醒", "在所有桌面显示", "窗口设置", "锁定穿透", "更多窗口操作"]
-        for (b, k) in zip(toolbarButtons, keys) { b.setHint(L(k)); b.setAccessibilityLabel(L(k)) }
+        for (b, k) in zip(toolbarButtons, keys) { b.setLabel(L(k)) }
         windowName.setAccessibilityLabel(L("窗口名称")); update(isLocked: isLocked, automaticHiding: automaticHiding, automaticFolding: automaticFolding); setAppearsOnAllSpaces(appearsOnAllSpaces)
         overflowButton.setActive(controlsExpanded, label: controlsExpanded ? L("收起窗口操作") : L("更多窗口操作")); tabStrip.relocalize(); home.relocalize()
     }
@@ -281,8 +283,9 @@ final class MiniWindowChromeView: NSView {
     private func scheduleTooltip(for button: ChromeButton) {
         dismissTooltip(); guard button.isEnabled else { return }; hoveredButton = button
         hoverTimer = Timer.common(interval: 0.3) { [weak self, weak button] in
-            guard let self, let button, button.isEnabled, hoveredButton === button, !button.isHidden, window?.isVisible == true else { return }
-            hoverTimer = nil; let sz = hoverTip.configure(button.hintText, maxWidth: max(40, bounds.width - 8)), inset = min(8, max(0, (bounds.width - sz.width) / 2))
+            guard let self, let button, button.isEnabled, hoveredButton === button, !button.isHidden, window?.isVisible == true,
+                  let text = button.hintText else { return }
+            hoverTimer = nil; let sz = hoverTip.configure(text, maxWidth: bounds.width - 8), inset = min(8, max(0, (bounds.width - sz.width) / 2))
             hoverTip.frame = NSRect(x: min(max(inset, button.frame.midX - sz.width / 2), bounds.width - sz.width - inset), y: 30, width: sz.width, height: sz.height); hoverTip.isHidden = false
         }
     }
@@ -298,12 +301,12 @@ final class MiniWindowChromeView: NSView {
 }
 
 @MainActor
-private final class ChromeTooltipView: NSView {
+final class ChromeTooltipView: NSView {
     private let label = NSTextField(labelWithString: "")
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect); wantsLayer = true; layer?.cornerRadius = 5
         label.font = .systemFont(ofSize: 11); label.alignment = .center; label.maximumNumberOfLines = 1
-        label.cell?.wraps = false; label.cell?.usesSingleLineMode = true; label.lineBreakMode = .byTruncatingTail; addSubview(label); setAccessibilityElement(false); refreshAppearance()
+        label.cell?.wraps = false; label.cell?.usesSingleLineMode = true; label.lineBreakMode = .byClipping; addSubview(label); setAccessibilityElement(false); refreshAppearance()
     }
     required init?(coder: NSCoder) { nil }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -315,9 +318,14 @@ private final class ChromeTooltipView: NSView {
             layer?.borderWidth = dark ? 0.5 : 0; layer?.borderColor = dark ? OrielPalette.border.withAlphaComponent(0.45).cgColor : nil; label.textColor = dark ? OrielPalette.ink : .white
         }
     }
-    func configure(_ text: String, maxWidth: CGFloat = .greatestFiniteMagnitude) -> NSSize {
-        label.stringValue = text; let w = min(ceil(label.intrinsicContentSize.width), max(0, maxWidth - 16)), h = ceil(label.intrinsicContentSize.height)
-        label.frame = NSRect(x: 8, y: 5, width: w, height: h); return NSSize(width: w + 16, height: h + 10)
+    func configure(_ text: String, maxWidth: CGFloat) -> NSSize {
+        label.stringValue = text
+        // 按单行实际宽度排版，窄窗只收紧留白，避免最后一个字被截掉。
+        let size = label.cell?.cellSize ?? label.intrinsicContentSize
+        let w = ceil(size.width), h = ceil(size.height)
+        let padding = min(8, max(0, floor((maxWidth - w) / 2)))
+        label.frame = NSRect(x: padding, y: 5, width: w, height: h)
+        return NSSize(width: w + 2 * padding, height: h + 10)
     }
 }
 
@@ -329,7 +337,18 @@ final class ChromeButton: NSButton {
     override var isEnabled: Bool { didSet { needsDisplay = true } }
     var iconOpacity: CGFloat { hovered && isEnabled ? 1 : restingOpacity }
     var onHover: ((Bool) -> Void)?
-    private(set) var hintText = ""
+    var hintText: String? {
+        switch symbol {
+        case .close: L("关闭")
+        case .minus: L("隐藏")
+        case .add: L("新建页签")
+        case .fold: active ? L("保持展开") : L("悬停展开")
+        case .eye: active ? L("保持显示") : L("边缘唤醒")
+        case .spaces: active ? L("仅当前桌面") : L("所有桌面")
+        case .lock where !active: L("点击穿透")
+        default: nil
+        }
+    }
     var isWindowControl: Bool { symbol == .minus || symbol == .close }
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { isEnabled }
@@ -337,11 +356,11 @@ final class ChromeButton: NSButton {
     fileprivate init(symbol: ChromeSymbol, label: String, action: @escaping (NSView) -> Void) {
         self.symbol = symbol; onPress = action; super.init(frame: .zero)
         title = ""; isBordered = false; setButtonType(.momentaryChange); target = self; self.action = #selector(pressed)
-        setHint(label); setAccessibilityLabel(label); focusRingType = .none
+        setLabel(label); focusRingType = .none
     }
     required init?(coder: NSCoder) { nil }
-    func setActive(_ value: Bool, label: String) { if active != value { active = value; needsDisplay = true }; setAccessibilityValue(value ? L("已开启") : L("已关闭")); setAccessibilityLabel(label); setHint(label) }
-    func setHint(_ text: String) { hintText = text; setAccessibilityHelp(text) }
+    func setActive(_ value: Bool, label: String) { if active != value { active = value; needsDisplay = true }; setAccessibilityValue(value ? L("已开启") : L("已关闭")); setLabel(label) }
+    fileprivate func setLabel(_ text: String) { setAccessibilityLabel(text); setAccessibilityHelp(text) }
     @objc private func pressed() { onHover?(false); onPress(self) }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func updateTrackingAreas() { super.updateTrackingAreas(); installTracking(&tracking, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect]) }

@@ -124,11 +124,14 @@ final class WindowChromeLayoutTests: XCTestCase {
         let chrome = makeChrome()
         chrome.layoutSubtreeIfNeeded()
         XCTAssertTrue(chrome.spacesButton.isHidden)
+        XCTAssertEqual(chrome.spacesButton.hintText, L("所有桌面"))
         XCTAssertEqual(chrome.spacesButton.accessibilityValue() as? String, L("当前桌面"))
         XCTAssertEqual(chrome.spacesButton.accessibilityLabel(), L("在所有桌面显示"))
         chrome.setAppearsOnAllSpaces(true)
         chrome.layoutSubtreeIfNeeded()
         XCTAssertFalse(chrome.spacesButton.isHidden)
+        XCTAssertEqual(chrome.spacesButton.hintText, L("仅当前桌面"))
+        XCTAssertEqual(chrome.spacesButton.accessibilityHelp(), L("仅在当前桌面显示"))
         XCTAssertEqual(chrome.spacesButton.accessibilityValue() as? String, L("所有桌面"))
         XCTAssertEqual(chrome.spacesButton.accessibilityLabel(), L("仅在当前桌面显示"))
         let labels = chrome.subviews.compactMap { ($0 as? NSButton)?.accessibilityLabel() }
@@ -139,11 +142,68 @@ final class WindowChromeLayoutTests: XCTestCase {
     func testEdgeRevealButtonReportsItsOwnState() {
         let chrome = makeChrome()
         chrome.update(isLocked: false, automaticHiding: true)
+        XCTAssertEqual(chrome.edgeRevealButton.hintText, L("保持显示"))
         XCTAssertEqual(chrome.edgeRevealButton.accessibilityValue() as? String, L("边缘唤醒已开启"))
         XCTAssertEqual(chrome.edgeRevealButton.accessibilityLabel(), L("关闭边缘唤醒"))
         chrome.update(isLocked: false, automaticHiding: false)
+        XCTAssertEqual(chrome.edgeRevealButton.hintText, L("边缘唤醒"))
         XCTAssertEqual(chrome.edgeRevealButton.accessibilityValue() as? String, L("边缘唤醒已关闭"))
         XCTAssertEqual(chrome.edgeRevealButton.accessibilityLabel(), L("开启边缘唤醒"))
+    }
+
+    func testToolbarHintsFitOnOneLineAtMinimumWindowWidth() throws {
+        let savedLanguage = UserDefaults.standard.string(forKey: L10n.languageKey)
+        defer { UserDefaults.standard.set(savedLanguage, forKey: L10n.languageKey) }
+        let chrome = makeChrome()
+        let panel = PanelShadowView(frame: NSRect(x: 0, y: 0, width: 120, height: 90))
+        let maxWidth = panel.bodyRect.width - 8
+        let tip = try XCTUnwrap(chrome.subviews.compactMap { $0 as? ChromeTooltipView }.first)
+        let label = try XCTUnwrap(tip.subviews.compactMap { $0 as? NSTextField }.first)
+        let cell = try XCTUnwrap(label.cell)
+        let buttons = chrome.subviews.compactMap { $0 as? ChromeButton }
+        for language in [AppLanguage.zhHans, .en] {
+            UserDefaults.standard.set(language.rawValue, forKey: L10n.languageKey)
+            chrome.relocalize()
+            for (fold, edge) in [(false, false), (true, false), (false, true)] {
+                chrome.update(isLocked: false, automaticHiding: edge, automaticFolding: fold)
+                chrome.setAppearsOnAllSpaces(fold)
+                XCTAssertEqual(chrome.foldButton.hintText, fold ? L("保持展开") : L("悬停展开"))
+                let hints = buttons.compactMap(\.hintText)
+                XCTAssertEqual(hints.count, 7)
+                for hint in hints {
+                    let size = tip.configure(hint, maxWidth: maxWidth)
+                    XCTAssertEqual(label.stringValue, hint)
+                    XCTAssertEqual(label.maximumNumberOfLines, 1, hint)
+                    XCTAssertFalse(cell.wraps, hint)
+                    XCTAssertGreaterThanOrEqual(label.frame.width, cell.cellSize.width, hint)
+                    XCTAssertLessThanOrEqual(size.width, maxWidth, hint)
+                }
+            }
+        }
+    }
+
+    func testHoverDuringToolbarExpansionSurvivesLayoutUntilResize() throws {
+        _ = NSApplication.shared
+        let chrome = makeChrome()
+        let panel = NSPanel(contentRect: NSRect(x: -4000, y: -4000, width: 112, height: 82),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.contentView = chrome
+        panel.orderBack(nil)
+        defer { panel.close() }
+        let overflow = try XCTUnwrap(chrome.subviews.compactMap { $0 as? ChromeButton }
+            .first { $0.accessibilityLabel() == L("更多窗口操作") })
+        let tip = try XCTUnwrap(chrome.subviews.compactMap { $0 as? ChromeTooltipView }.first)
+        overflow.onHover?(true)
+        overflow.onHover?(false)
+        chrome.foldButton.onHover?(true)
+        chrome.needsLayout = true
+        chrome.layoutSubtreeIfNeeded()
+        waitForControls("Expected the fold hint after expansion") { !tip.isHidden }
+        XCTAssertTrue(chrome.bounds.contains(tip.frame))
+        panel.setContentSize(NSSize(width: 112, height: 100))
+        chrome.layoutSubtreeIfNeeded()
+        XCTAssertTrue(tip.isHidden)
     }
 
     func testSettingsIconReportsHoverWithoutWaitingForClick() {

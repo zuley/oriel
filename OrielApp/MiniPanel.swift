@@ -56,7 +56,8 @@ final class MiniPanel: NSPanel, NSWindowDelegate, PageHost {
         self.actions = actions; pages = PageFactory(library: library, watchlist: watchlist, notes: notes)
         backgroundOpacity = preferences.backgroundOpacity; contentOpacity = preferences.contentOpacity
         super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel, .resizable], backing: .buffered, defer: false)
-        title = L("Oriel 迷你窗"); configureFloating(); isMovable = true; isMovableByWindowBackground = false; acceptsMouseMovedEvents = true
+        // 点击小窗任意位置都接管键盘（仍不激活 App），否则 ⌘Q 等系统快捷键会落到下方的前台应用。
+        title = L("Oriel 迷你窗"); configureFloating(); becomesKeyOnlyIfNeeded = false; isMovable = true; isMovableByWindowBackground = false; acceptsMouseMovedEvents = true
         contentMinSize = CGSize(width: min(frame.width, 120), height: min(frame.height, 90)); expandedMinimumHeight = contentMinSize.height
         chrome = MiniWindowChromeView(actions: .init(
             addTab: { [weak self] in self?.addTab() }, selectTab: { [weak self] in self?.selectTab(number: $0) },
@@ -83,7 +84,12 @@ final class MiniPanel: NSPanel, NSWindowDelegate, PageHost {
         if let m = n.object as? NSMenu, canManageTabs, !trackingMenus.isEmpty || frame.contains(NSEvent.mouseLocation) { trackingMenus.insert(ObjectIdentifier(m)) }
     }
     @objc private func menuEnded(_ n: Notification) { if let m = n.object as? NSMenu { trackingMenus.remove(ObjectIdentifier(m)) } }
-    override func performKeyEquivalent(with event: NSEvent) -> Bool { handleTabKeyEquivalent(event) || super.performKeyEquivalent(with: event) }
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if isKeyWindow, event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command, event.charactersIgnoringModifiers?.lowercased() == "q" {
+            NSApp.terminate(nil); return true  // 走 applicationShouldTerminate，CloseGuard 照常确认
+        }
+        return handleTabKeyEquivalent(event) || super.performKeyEquivalent(with: event)
+    }
     override var canBecomeKey: Bool { !ignoresMouseEvents }
     override var canBecomeMain: Bool { false }
     func setAppearsOnAllSpaces(_ enabled: Bool) {

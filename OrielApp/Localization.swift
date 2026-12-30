@@ -51,6 +51,7 @@ enum L10n {
         "说明.txt": "README.txt", "Oriel 迷你窗": "Oriel Mini Window", "新建页签": "New Tab", "收起为横条": "Collapse to Bar", "窗口设置": "Window Settings", "更多窗口操作": "More Window Actions", "收起到菜单栏": "Collapse to Menu Bar",
         "结束并关闭": "End and Close", "关闭边缘唤醒": "Turn Off Edge Reveal", "开启边缘唤醒": "Turn On Edge Reveal", "边缘唤醒已开启": "Edge Reveal On", "边缘唤醒已关闭": "Edge Reveal Off", "保持展开": "Keep Expanded", "透明度设置": "Opacity Settings",
         "解除锁定穿透": "Unlock Click-Through", "仅在当前桌面显示": "Show on This Desktop Only", "所有桌面": "All Desktops", "当前桌面": "This Desktop", "收起窗口操作": "Collapse Window Actions", "关闭当前页签": "Close Current Tab",
+        "隐藏": "Hide", "保持显示": "Keep Visible", "仅当前桌面": "This Desktop", "点击穿透": "Click-Through",
         "未命名": "Untitled", "取消穿透": "Disable Click-Through", "内容透明度": "Content Opacity", "背景透明度": "Background Opacity", "向左变透明，向右变清晰": "More transparent to the left, more opaque to the right", "全部页签": "All Tabs",
         "切换页签": "Switch Tabs", "首页": "Home", "终端": "Terminal", "小说": "Novel", "自选股": "Stocks", "便签": "Notes", "浏览器": "Browser", "无法启动 Shell。返回首页后可重试。": "Could not start the shell. Go back to Home and try again.",
         "内存 %@，CPU %@": "Memory %@, CPU %@",
